@@ -1,6 +1,6 @@
 {
   "name": "backpressure",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Watches CPU load, memory, I/O pressure and free disk space and tells every agent (main and subagents) when the machine is under pressure.",
   "author": {
     "name": "Ales Langer"
