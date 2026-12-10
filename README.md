@@ -1,8 +1,10 @@
-# Backpressure
+# Backpressure: a Claude Code CLI mod
 
-**Resource pressure alerts for Claude Code sessions and subagents.**
+**A mod for the Claude Code CLI: resource pressure alerts for its sessions and subagents.**
 
 When several agents share a machine, each can start a build, download, or memory-heavy job without knowing how busy the machine already is. Backpressure monitors CPU load, available memory, disk space, and Linux I/O stalls. When a resource comes under pressure, it tells the agents what is constrained and suggests how to reduce demand. Tool calls continue as usual.
+
+![Backpressure resource row with coloured CPU, RAM and disk meters](docs/band.png)
 
 ```text
 backpressure: this machine is under resource pressure (WARN). Other agents share it.
@@ -10,32 +12,31 @@ backpressure: this machine is under resource pressure (WARN). Other agents share
 Please: avoid large downloads, builds, caches and docker images; do not delete files to free space without asking the user.
 ```
 
-![The Backpressure row: CPU, RAM and two disks with coloured meters, the root disk in yellow at 91%](docs/band.png)
-
 A coloured row always shows CPU load, memory in use and each watched disk, each with a small meter, and adds I/O or memory stalls when they occur. Green is normal, yellow a warning (⚠), red critical (⛔), in the theme's own colours. CPU is load per core, so it can pass 100% when work queues up. In the terminal the row sits under the prompt, directly above your own status line, which stays as it is; in the desktop app, which has no status line, it sits above the prompt. Where the window is too narrow, whole items wrap onto the next line; only when there are no rows left for that do the meters give way to the bare numbers. A toast appears when the overall state becomes critical. Agents are told only about resources under pressure.
 
 ## Quick start
 
-Backpressure requires Claude Code with hooks-module support (tested with **2.1.341**). It has samplers for **Linux and WSL**, **macOS**, and **Windows**. Linux stall metrics require readable `/proc/pressure` files. Native Windows sampling requires `powershell.exe` (Windows PowerShell 5.1). The macOS and Windows samplers have parser tests using documented output formats and still need validation on those systems.
-
-Use a GitHub account with read access to clone the repository. The installer sets up Backpressure for the current user.
+Backpressure requires [Claude Code with mod support](https://code.claude.com/docs/en/plugins/mods/overview) (tested with **2.1.341**). Install from GitHub at user scope.
 
 ```sh
-git clone git@github.com:aleslanger/backpressure.git
+claude plugin install backpressure --marketplace aleslanger/backpressure --scope user
+```
+
+New sessions load it automatically. In a running session, use `/reload-plugins`.
+
+### Install from a local checkout
+
+```sh
+git clone https://github.com/aleslanger/backpressure.git
 cd backpressure
 ./install.sh
 ```
 
-On Windows, run `bash install.sh` from Git Bash. The script validates the mod, registers the checkout as a local marketplace, and installs `backpressure@backpressure` at user scope. New sessions load it automatically. In a running session, use `/reload-plugins`.
-
-### Other ways to load Backpressure
-
-| To | Run |
-| --- | --- |
-| Try it for one session from the checkout | `claude --plugin-dir .` |
-| Install directly from GitHub with repository access | `claude plugin install backpressure --marketplace aleslanger/backpressure --scope user` |
+On Windows, run `bash install.sh` from Git Bash. The script validates the mod and installs `backpressure@backpressure` from the local marketplace at user scope. To try the checkout for one session, run `claude --plugin-dir .` from the repository root.
 
 ## What it monitors
+
+Backpressure samples local system metrics on Linux, WSL, macOS and Windows. It adds pressure notes to the affected Claude Code session and its subagents. The plugin makes no network requests of its own. Linux stall metrics require readable `/proc/pressure` files. Native Windows sampling requires Windows PowerShell 5.1 (`powershell.exe`). The macOS and Windows samplers have fixture-based tests and still need validation on those systems.
 
 | Signal | Linux and WSL | macOS | Windows | Default warning / critical |
 | --- | --- | --- | --- | --- |
@@ -82,7 +83,9 @@ At session start, Backpressure logs configuration corrections. It uses defaults 
 
 ## Update or uninstall
 
-Run these commands from the checkout where you installed the mod. On Windows, use Git Bash.
+If you installed from GitHub, run `claude plugin update backpressure@backpressure --scope user` to update or `claude plugin uninstall backpressure@backpressure --scope user` to uninstall.
+
+For a local installation, run these commands from the checkout. On Windows, use Git Bash.
 
 | Action | Script | Make target |
 | --- | --- | --- |
@@ -93,6 +96,8 @@ Run these commands from the checkout where you installed the mod. On Windows, us
 The update fast-forwards the checkout if its branch tracks an upstream, validates and tests the mod, then refreshes the marketplace and the installed plugin. Run `/reload-plugins` to apply the update in an open session. Uninstall removes both the plugin and its marketplace entry.
 
 ## Development
+
+See [Contributing](CONTRIBUTING.md) for what to include in a bug report or pull request. See the [changelog](CHANGELOG.md) for version history.
 
 ```sh
 make check
