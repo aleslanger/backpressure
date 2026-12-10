@@ -1,0 +1,15 @@
+{
+  "name": "backpressure",
+  "owner": {
+    "name": "Ales Langer"
+  },
+  "plugins": [
+    {
+      "name": "backpressure",
+      "source": "./"
+    }
+  ],
+  "metadata": {
+    "description": "Machine resource monitor for Claude Code agents"
+  }
+}

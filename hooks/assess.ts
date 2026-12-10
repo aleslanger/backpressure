@@ -1,0 +1,151 @@
+// Pure evaluation: a raw sample plus thresholds -> per-resource levels and text.
+
+export type Level = 'ok' | 'warn' | 'crit'
+
+export type Psi = { someAvg10: number; fullAvg10: number }
+
+export type Disk = { mount: string; device: string; usedPercent: number; freeBytes: number }
+
+export type Sample = {
+  cpus: number | null
+  load1: number | null
+  /** True where load1 is derived from CPU busy % and the run queue (Windows), not a kernel average. */
+  isLoadEstimate: boolean
+  memTotalKiB: number | null
+  memAvailableKiB: number | null
+  psiMemory: Psi | null
+  /** The kernel's own memory-pressure verdict where one exists (macOS); null elsewhere. */
+  memPressure: Level | null
+  psiIo: Psi | null
+  disks: readonly Disk[]
+  errors: readonly string[]
+}
+
+export type Thresholds = {
+  loadPerCpuWarn: number
+  loadPerCpuCrit: number
+  memAvailablePercentWarn: number
+  memAvailablePercentCrit: number
+  psiWarn: number
+  psiCrit: number
+  diskUsedPercentWarn: number
+  diskUsedPercentCrit: number
+  diskFreeGiBCrit: number
+}
+
+export type Finding = { resource: string; level: Level; text: string }
+
+export type Assessment = { level: Level; findings: readonly Finding[]; summary: string }
+
+const GIB = 1024 ** 3
+export const LEVEL_RANK: Readonly<Record<Level, number>> = { ok: 0, warn: 1, crit: 2 }
+
+export const worst = (levels: readonly Level[]): Level =>
+  levels.reduce<Level>((acc, l) => (LEVEL_RANK[l] > LEVEL_RANK[acc] ? l : acc), 'ok')
+
+const above = (value: number, warn: number, crit: number): Level =>
+  value >= crit ? 'crit' : value >= warn ? 'warn' : 'ok'
+
+const below = (value: number, warn: number, crit: number): Level =>
+  value <= crit ? 'crit' : value <= warn ? 'warn' : 'ok'
+
+const psiLevel = (psi: Psi, t: Thresholds): Level =>
+  psi.fullAvg10 >= t.psiCrit ? 'crit' : psi.someAvg10 >= t.psiWarn ? 'warn' : 'ok'
+
+const fmtGiB = (bytes: number): string => `${(bytes / GIB).toFixed(1)}G`
+
+const assessCpu = (s: Sample, t: Thresholds): Finding | null => {
+  if (s.cpus === null || s.load1 === null) return null
+  const perCpu = s.load1 / s.cpus
+  const level = above(perCpu, t.loadPerCpuWarn, t.loadPerCpuCrit)
+  const label = s.isLoadEstimate ? 'cpu load ~' : 'cpu load '
+  return { resource: 'cpu', level, text: `${label}${s.load1.toFixed(1)}/${s.cpus} cores` }
+}
+
+const assessMemoryAvailable = (s: Sample, t: Thresholds): Finding | null => {
+  if (s.memTotalKiB === null || s.memAvailableKiB === null) return null
+  const availPercent = (s.memAvailableKiB / s.memTotalKiB) * 100
+  return {
+    resource: 'memory:available',
+    level: below(availPercent, t.memAvailablePercentWarn, t.memAvailablePercentCrit),
+    text: `memory ${fmtGiB(s.memAvailableKiB * 1024)} available (${availPercent.toFixed(0)}%)`,
+  }
+}
+
+const assessMemoryPsi = (s: Sample, t: Thresholds): Finding | null => {
+  if (s.psiMemory === null) return null
+  const { someAvg10, fullAvg10 } = s.psiMemory
+  return {
+    resource: 'memory:psi',
+    level: psiLevel(s.psiMemory, t),
+    text: `memory stall ${someAvg10.toFixed(0)}% some, ${fullAvg10.toFixed(0)}% full`,
+  }
+}
+
+const PRESSURE_NAME: Readonly<Record<Level, string>> = { ok: 'normal', warn: 'warning', crit: 'critical' }
+
+const assessMemoryPressure = (s: Sample): Finding | null =>
+  s.memPressure === null
+    ? null
+    : { resource: 'memory:pressure', level: s.memPressure, text: `kernel memory pressure: ${PRESSURE_NAME[s.memPressure]}` }
+
+const assessIo = (s: Sample, t: Thresholds): Finding | null => {
+  if (s.psiIo === null) return null
+  const level = psiLevel(s.psiIo, t)
+  return { resource: 'io', level, text: `disk I/O stall ${s.psiIo.someAvg10.toFixed(0)}%` }
+}
+
+const assessDisk = (d: Disk, t: Thresholds): Finding => {
+  // Percent drives warn/crit. The free-space floor only escalates a filesystem that
+  // already warns, so a small filesystem (a 1 GiB tmpfs, /boot) is judged by percent alone.
+  const byPercent = above(d.usedPercent, t.diskUsedPercentWarn, t.diskUsedPercentCrit)
+  const isUnderFloor = d.freeBytes / GIB <= t.diskFreeGiBCrit
+  const level: Level = byPercent === 'warn' && isUnderFloor ? 'crit' : byPercent
+  return { resource: `disk:${d.mount}`, level, text: `disk ${d.mount} ${d.usedPercent}% used (${fmtGiB(d.freeBytes)} free)` }
+}
+
+const ADVICE: Record<string, string> = {
+  cpu: 'avoid starting parallel builds/tests; prefer sequential work',
+  memory: 'avoid memory-heavy jobs (large builds, many parallel processes, big datasets)',
+  io: 'avoid heavy disk I/O (bulk copies, large installs, full-repo scans)',
+  disk: 'avoid large downloads, builds, caches and docker images; do not delete files to free space without asking the user',
+}
+
+const adviceFor = (resource: string): string => ADVICE[resource.split(':')[0] ?? resource] ?? ''
+
+/** Builds the overall level and summary from per-resource findings. */
+export const fromFindings = (findings: readonly Finding[]): Assessment => {
+  const level = worst(findings.map(f => f.level))
+  const summary = findings.filter(f => f.level !== 'ok').map(f => `${f.text} [${f.level}]`).join('; ')
+  return { level, findings, summary }
+}
+
+export const assess = (s: Sample, t: Thresholds): Assessment =>
+  fromFindings(
+    [assessCpu(s, t), assessMemoryAvailable(s, t), assessMemoryPsi(s, t), assessMemoryPressure(s), assessIo(s, t), ...s.disks.map(d => assessDisk(d, t))]
+      .filter((f): f is Finding => f !== null),
+  )
+
+/** A stable key: changes only when some resource changes level. */
+export const signature = (a: Assessment): string =>
+  a.findings.filter(f => f.level !== 'ok').map(f => `${f.resource}=${f.level}`).sort().join(',')
+
+export const statusLine = (a: Assessment): string | undefined => {
+  if (a.level === 'ok') return undefined
+  const icon = a.level === 'crit' ? '⛔' : '⚠'
+  const parts = a.findings.filter(f => f.level !== 'ok').map(f => f.text)
+  return `${icon} ${parts.join(' · ')}`
+}
+
+export const modelNote = (a: Assessment): string => {
+  if (a.level === 'ok') {
+    return 'backpressure: machine resources are back to normal; resource constraints from earlier notes no longer apply.'
+  }
+  const bad = a.findings.filter(f => f.level !== 'ok')
+  const advice = [...new Set(bad.map(f => adviceFor(f.resource)).filter(x => x !== ''))]
+  return [
+    `backpressure: this machine is under resource pressure (${a.level.toUpperCase()}). Other agents share it.`,
+    ...bad.map(f => `- ${f.text} [${f.level}]`),
+    `Please: ${advice.join('; ')}.`,
+  ].join('\n')
+}

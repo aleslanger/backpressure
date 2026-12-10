@@ -1,0 +1,87 @@
+{
+  "name": "backpressure",
+  "version": "0.1.0",
+  "description": "Watches CPU load, memory, I/O pressure and free disk space and tells every agent (main and subagents) when the machine is under pressure.",
+  "author": {
+    "name": "Ales Langer"
+  },
+  "homepage": "https://github.com/aleslanger/backpressure",
+  "repository": "https://github.com/aleslanger/backpressure",
+  "license": "MIT",
+  "userConfig": {
+    "intervalSeconds": {
+      "type": "number",
+      "title": "Sampling interval (s)",
+      "description": "How often to sample the machine.",
+      "default": 15,
+      "min": 2
+    },
+    "remindMinutes": {
+      "type": "number",
+      "title": "Critical reminder (min)",
+      "description": "Repeat the note to each agent while the state stays critical.",
+      "default": 10,
+      "min": 1
+    },
+    "diskPaths": {
+      "type": "string",
+      "title": "Disk paths",
+      "description": "Space-separated paths whose filesystems are checked (Windows: drive letters like C:). Empty: Linux / /home /tmp; macOS /System/Volumes/Data; Windows every fixed drive.",
+      "default": ""
+    },
+    "loadPerCpuWarn": {
+      "type": "number",
+      "title": "Load per CPU: warn",
+      "description": "1-minute load average divided by CPU count.",
+      "default": 1.0
+    },
+    "loadPerCpuCrit": {
+      "type": "number",
+      "title": "Load per CPU: critical",
+      "description": "1-minute load average divided by CPU count.",
+      "default": 2.0
+    },
+    "memAvailablePercentWarn": {
+      "type": "number",
+      "title": "Available memory %: warn",
+      "description": "MemAvailable as % of total, at or below.",
+      "default": 15
+    },
+    "memAvailablePercentCrit": {
+      "type": "number",
+      "title": "Available memory %: critical",
+      "description": "MemAvailable as % of total, at or below.",
+      "default": 7
+    },
+    "psiWarn": {
+      "type": "number",
+      "title": "Pressure stall %: warn",
+      "description": "PSI some avg10 for memory and I/O, at or above.",
+      "default": 20
+    },
+    "psiCrit": {
+      "type": "number",
+      "title": "Pressure stall %: critical",
+      "description": "PSI full avg10 for memory and I/O, at or above.",
+      "default": 20
+    },
+    "diskUsedPercentWarn": {
+      "type": "number",
+      "title": "Disk used %: warn",
+      "description": "At or above.",
+      "default": 90
+    },
+    "diskUsedPercentCrit": {
+      "type": "number",
+      "title": "Disk used %: critical",
+      "description": "At or above.",
+      "default": 97
+    },
+    "diskFreeGiBCrit": {
+      "type": "number",
+      "title": "Disk free GiB: critical",
+      "description": "A filesystem already at the warn percentage becomes critical at or below this much free space.",
+      "default": 2
+    }
+  }
+}

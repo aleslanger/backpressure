@@ -1,0 +1,429 @@
+import { describe, expect, test } from 'claude-code/testing'
+
+import { assess, modelNote, signature, statusLine } from './assess'
+import type { Sample } from './assess'
+import { DEFAULTS, readConfig } from './config'
+import { decide } from './notify'
+import { parseCpuList, parseDf, parseLoadavg, parseMeminfo, parsePsi } from './parse'
+import { parseSysctl, parseVmStatAvailableKiB } from './parse-macos'
+import { parseWindows } from './parse-windows'
+import { MIN_INTERVAL_SECONDS, resolveDiskPaths, toPlatform } from './platform'
+import { smoothLoad } from './smooth'
+import { RECOVERY_SAMPLES, stabilise } from './stabilise'
+import type { Stable } from './stabilise'
+
+const GIB_KIB = 1024 * 1024
+const THRESHOLDS = readConfig({}).thresholds
+
+const calmSample = (over: Partial<Sample> = {}): Sample => ({
+  cpus: 16,
+  load1: 2,
+  isLoadEstimate: false,
+  memTotalKiB: 32 * GIB_KIB,
+  memAvailableKiB: 16 * GIB_KIB,
+  psiMemory: { someAvg10: 0, fullAvg10: 0 },
+  memPressure: null,
+  psiIo: { someAvg10: 0, fullAvg10: 0 },
+  disks: [{ mount: '/', device: '/dev/a', usedPercent: 50, freeBytes: 200 * 1024 ** 3 }],
+  errors: [],
+  ...over,
+})
+
+describe('parse', () => {
+  test('reads 1-minute load', () => {
+    expect(parseLoadavg('3.52 2.10 1.00 2/900 1234\n')).toBe(3.52)
+  })
+
+  test('counts CPUs from ranges and singles', () => {
+    expect(parseCpuList('0-15\n')).toBe(16)
+    expect(parseCpuList('0,2-3')).toBe(3)
+    expect(parseCpuList('')).toBe(null)
+  })
+
+  test('rejects reversed or malformed CPU ranges', () => {
+    expect(parseCpuList('5-2')).toBe(null)
+    expect(parseCpuList('0-15,5-2')).toBe(null)
+    expect(parseCpuList('0-x')).toBe(null)
+    expect(parseCpuList('1.5')).toBe(null)
+    expect(parseCpuList('0-1-2')).toBe(null)
+  })
+
+  test('reads MemTotal and MemAvailable', () => {
+    const text = 'MemTotal:       32473188 kB\nMemFree:         1772528 kB\nMemAvailable:   11237868 kB\n'
+    expect(parseMeminfo(text)).toEqual({ totalKiB: 32473188, availableKiB: 11237868 })
+    expect(parseMeminfo('MemTotal: 1 kB\n')).toBe(null)
+  })
+
+  test('reads PSI some/full avg10', () => {
+    const text = 'some avg10=12.50 avg60=1.00 avg300=0.00 total=1\nfull avg10=3.25 avg60=0.00 avg300=0.00 total=1\n'
+    expect(parsePsi(text)).toEqual({ someAvg10: 12.5, fullAvg10: 3.25 })
+    expect(parsePsi('garbage')).toBe(null)
+  })
+
+  test('parses df -kP and deduplicates one filesystem mounted twice', () => {
+    const text = [
+      'Filesystem     1024-blocks      Used Available Capacity Mounted on',
+      '/dev/nvme0n1p7  475588584 431955536  19400960      96% /',
+      '/dev/nvme0n1p7  475588584 431955536  19400960      96% /',
+      'tmpfs            16236596   5650176  10586420      35% /mnt/my disk',
+    ].join('\n')
+    expect(parseDf(text)).toEqual({
+      disks: [
+        { device: '/dev/nvme0n1p7', freeBytes: 19400960 * 1024, usedPercent: 96, mount: '/' },
+        { device: 'tmpfs', freeBytes: 10586420 * 1024, usedPercent: 35, mount: '/mnt/my disk' },
+      ],
+      unparsed: [],
+    })
+  })
+
+  test('reports df rows it cannot read instead of dropping them silently', () => {
+    const text = [
+      'Filesystem 1024-blocks Used Available Capacity Mounted on',
+      'proc 0 0 0 - /proc',
+      '/dev/a 100 50 50 50% /',
+    ].join('\n')
+    const result = parseDf(text)
+    expect(result.disks.map(d => d.mount)).toEqual(['/'])
+    expect(result.unparsed).toEqual(['proc 0 0 0 - /proc'])
+  })
+
+  test('keeps separate tmpfs mounts that share the device name', () => {
+    const text = [
+      'Filesystem     1024-blocks      Used Available Capacity Mounted on',
+      'tmpfs            16236596   5741956  10494640      36% /tmp',
+      'tmpfs            16236592      5264  16231328       1% /dev/shm',
+    ].join('\n')
+    expect(parseDf(text).disks.map(d => d.mount)).toEqual(['/tmp', '/dev/shm'])
+  })
+
+  test('keeps a filesystem with negative available blocks', () => {
+    const text = 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/a 100000 99000 -4000 105% /\n'
+    const { disks } = parseDf(text)
+    expect(disks).toEqual([{ device: '/dev/a', freeBytes: -4000 * 1024, usedPercent: 105, mount: '/' }])
+    expect(assess(calmSample({ disks }), THRESHOLDS).level).toBe('crit')
+  })
+})
+
+describe('assess', () => {
+  test('a calm machine is ok with no status line', () => {
+    const a = assess(calmSample(), THRESHOLDS)
+    expect(a.level).toBe('ok')
+    expect(statusLine(a)).toBe(undefined)
+    expect(signature(a)).toBe('')
+  })
+
+
+  test('disk at 96% warns, at 98% is critical', () => {
+    const warnDisk = { mount: '/', device: '/dev/a', usedPercent: 96, freeBytes: 18 * 1024 ** 3 }
+    expect(assess(calmSample({ disks: [warnDisk] }), THRESHOLDS).level).toBe('warn')
+    const critDisk = { ...warnDisk, usedPercent: 98 }
+    expect(assess(calmSample({ disks: [critDisk] }), THRESHOLDS).level).toBe('crit')
+  })
+
+  test('a small, nearly empty filesystem stays quiet despite little free space', () => {
+    const tmpfs = { mount: '/tmp', device: 'tmpfs', usedPercent: 1, freeBytes: 1 * 1024 ** 3 }
+    expect(assess(calmSample({ disks: [tmpfs] }), THRESHOLDS).level).toBe('ok')
+  })
+
+  test('free space under the floor turns a warning disk critical', () => {
+    const disk = { mount: '/data', device: '/dev/b', usedPercent: 92, freeBytes: 1 * 1024 ** 3 }
+    expect(assess(calmSample({ disks: [disk] }), THRESHOLDS).level).toBe('crit')
+    const roomy = { ...disk, freeBytes: 40 * 1024 ** 3 }
+    expect(assess(calmSample({ disks: [roomy] }), THRESHOLDS).level).toBe('warn')
+  })
+
+  test('load per CPU drives the cpu level', () => {
+    expect(assess(calmSample({ load1: 20 }), THRESHOLDS).level).toBe('warn')
+    expect(assess(calmSample({ load1: 40 }), THRESHOLDS).level).toBe('crit')
+  })
+
+  test('memory: low MemAvailable or a full memory stall is critical', () => {
+    expect(assess(calmSample({ memAvailableKiB: 1 * GIB_KIB }), THRESHOLDS).level).toBe('crit')
+    expect(assess(calmSample({ psiMemory: { someAvg10: 30, fullAvg10: 0 } }), THRESHOLDS).level).toBe('warn')
+    expect(assess(calmSample({ psiMemory: { someAvg10: 30, fullAvg10: 25 } }), THRESHOLDS).level).toBe('crit')
+  })
+
+  test('memory PSI still reports pressure when meminfo is unavailable', () => {
+    const a = assess(calmSample({
+      memTotalKiB: null,
+      memAvailableKiB: null,
+      psiMemory: { someAvg10: 30, fullAvg10: 25 },
+    }), THRESHOLDS)
+    expect(a.level).toBe('crit')
+    expect(modelNote(a)).toContain('memory-heavy jobs')
+  })
+
+  test('missing sensors are skipped, not treated as pressure', () => {
+    const a = assess(calmSample({ cpus: null, psiIo: null, memTotalKiB: null, disks: [] }), THRESHOLDS)
+    expect(a.level).toBe('ok')
+  })
+
+  test('the model note names the problem and advice; recovery says so', () => {
+    const a = assess(calmSample({ load1: 40 }), THRESHOLDS)
+    const note = modelNote(a)
+    expect(note).toContain('CRIT')
+    expect(note).toContain('cpu load 40.0/16 cores')
+    expect(note).toContain('parallel builds')
+    expect(modelNote(assess(calmSample(), THRESHOLDS))).toContain('back to normal')
+  })
+})
+
+describe('stabilise', () => {
+  const run = (loads: readonly number[]): Stable | null =>
+    loads.reduce<Stable | null>((prev, load1) => stabilise(prev, assess(calmSample({ load1 }), THRESHOLDS)), null)
+  const WARN_LOAD = 20
+  const CALM_LOAD = 2
+
+  test('a rise shows at once', () => {
+    expect(run([CALM_LOAD, WARN_LOAD])?.assessment.level).toBe('warn')
+  })
+
+  test('a fall shows only after it has lasted the recovery samples', () => {
+    const calmTail = (n: number): number[] => Array.from({ length: n }, () => CALM_LOAD)
+    expect(run([WARN_LOAD, ...calmTail(RECOVERY_SAMPLES - 1)])?.assessment.level).toBe('warn')
+    expect(run([WARN_LOAD, ...calmTail(RECOVERY_SAMPLES)])?.assessment.level).toBe('ok')
+  })
+
+  test('warning samples count toward leaving critical, but not toward normal', () => {
+    const path = [40, WARN_LOAD, WARN_LOAD, CALM_LOAD]
+    expect(run(path)?.assessment.level).toBe('warn')
+    expect(run([...path, CALM_LOAD])?.assessment.level).toBe('warn')
+    expect(run([...path, CALM_LOAD, CALM_LOAD])?.assessment.level).toBe('ok')
+  })
+
+  test('a missing disk preserves its alert and interrupts the recovery streak', () => {
+    const disk = { mount: '/', device: '/dev/a', freeBytes: 200 * 1024 ** 3 }
+    const full = assess(calmSample({ disks: [{ ...disk, usedPercent: 98 }] }), THRESHOLDS)
+    const calm = assess(calmSample(), THRESHOLDS)
+    const missing = assess(calmSample({ disks: [] }), THRESHOLDS)
+    const beforeFailure = stabilise(stabilise(stabilise(null, full), calm), calm)
+    let stable = stabilise(beforeFailure, missing)
+    expect(signature(stable.assessment)).toBe(signature(full))
+    expect(statusLine(stable.assessment)).toContain('unavailable')
+    for (let i = 0; i < RECOVERY_SAMPLES - 1; i++) stable = stabilise(stable, calm)
+    expect(stable.assessment.level).toBe('crit')
+    expect(stabilise(stable, calm).assessment.level).toBe('ok')
+  })
+
+  test('healthy PSI does not clear a low-memory alert while meminfo is missing', () => {
+    const lowMemory = assess(calmSample({ memAvailableKiB: 1 }), THRESHOLDS)
+    const missing = assess(calmSample({ memTotalKiB: null, memAvailableKiB: null }), THRESHOLDS)
+    const stable = stabilise(stabilise(null, lowMemory), missing)
+    expect(stable.assessment.level).toBe('crit')
+  })
+
+  test('a value flapping around the threshold keeps one signature', () => {
+    const flaps = [WARN_LOAD, CALM_LOAD, WARN_LOAD, CALM_LOAD, WARN_LOAD, CALM_LOAD]
+    const signatures = flaps.map((_, i) => signature(run(flaps.slice(0, i + 1))?.assessment ?? assess(calmSample(), THRESHOLDS)))
+    expect(new Set(signatures).size).toBe(1)
+  })
+
+  test('the stabilised finding carries the current numbers', () => {
+    const text = run([WARN_LOAD, CALM_LOAD])?.assessment.findings.find(f => f.resource === 'cpu')?.text
+    expect(text).toBe('cpu load 2.0/16 cores')
+  })
+})
+
+describe('decide', () => {
+  const REMIND = 600_000
+  const warn = { signature: 'disk:/=warn', level: 'warn' as const }
+  const crit = { signature: 'disk:/=crit', level: 'crit' as const }
+  const ok = { signature: '', level: 'ok' as const }
+
+  test('a new loop on a calm machine hears nothing', () => {
+    expect(decide(undefined, ok, 0, REMIND)).toEqual({ send: false, told: undefined })
+  })
+
+  test('a new loop under pressure is told once', () => {
+    const first = decide(undefined, warn, 0, REMIND)
+    expect(first.send).toBe(true)
+    expect(decide(first.told, warn, 1000, REMIND).send).toBe(false)
+  })
+
+  test('a change is told, recovery included, and recovery forgets the loop', () => {
+    const told = decide(undefined, warn, 0, REMIND).told
+    expect(decide(told, crit, 10, REMIND).send).toBe(true)
+    expect(decide(told, ok, 10, REMIND)).toEqual({ send: true, told: undefined })
+  })
+
+  test('a steady critical state is repeated after the reminder interval only', () => {
+    const told = decide(undefined, crit, 0, REMIND).told
+    expect(decide(told, crit, REMIND - 1, REMIND).send).toBe(false)
+    expect(decide(told, crit, REMIND, REMIND).send).toBe(true)
+  })
+
+  test('a steady warning is not repeated', () => {
+    const told = decide(undefined, warn, 0, REMIND).told
+    expect(decide(told, warn, REMIND * 10, REMIND).send).toBe(false)
+  })
+})
+
+describe('config', () => {
+  test('defaults apply and interval has a floor, with a warning', () => {
+    const c = readConfig({ intervalSeconds: 0 })
+    expect(c.intervalMs).toBe(2000)
+    expect(c.warnings.join('\n')).toContain('intervalSeconds=0')
+    expect(c.diskPathsText).toBe('')
+    expect(c.thresholds.diskUsedPercentWarn).toBe(DEFAULTS.diskUsedPercentWarn)
+  })
+
+  test('defaults give no warnings', () => {
+    expect(readConfig({}).warnings).toEqual([])
+  })
+
+  test('the critical reminder has a floor of one minute', () => {
+    const c = readConfig({ remindMinutes: 0 })
+    expect(c.remindMs).toBe(60_000)
+    expect(c.warnings.join('\n')).toContain('remindMinutes=0')
+  })
+
+  test('a warn/crit pair out of order falls back to its defaults', () => {
+    const c = readConfig({ diskUsedPercentWarn: 99, diskUsedPercentCrit: 95, memAvailablePercentWarn: 5, memAvailablePercentCrit: 10 })
+    expect(c.thresholds.diskUsedPercentWarn).toBe(DEFAULTS.diskUsedPercentWarn)
+    expect(c.thresholds.diskUsedPercentCrit).toBe(DEFAULTS.diskUsedPercentCrit)
+    expect(c.thresholds.memAvailablePercentWarn).toBe(DEFAULTS.memAvailablePercentWarn)
+    expect(c.warnings).toHaveLength(2)
+  })
+
+  test('negative thresholds fall back to their defaults, with a warning', () => {
+    const c = readConfig({ psiWarn: -1, diskFreeGiBCrit: -5, loadPerCpuWarn: -1 })
+    expect(c.thresholds.psiWarn).toBe(DEFAULTS.psiWarn)
+    expect(c.thresholds.diskFreeGiBCrit).toBe(DEFAULTS.diskFreeGiBCrit)
+    expect(c.thresholds.loadPerCpuWarn).toBe(DEFAULTS.loadPerCpuWarn)
+    expect(c.warnings.join('\n')).toContain('psiWarn=-1')
+    expect(c.warnings.join('\n')).toContain('diskFreeGiBCrit=-5')
+  })
+
+  test('a warn/crit pair in order is kept', () => {
+    const c = readConfig({ loadPerCpuWarn: 0.5, loadPerCpuCrit: 0.8 })
+    expect(c.thresholds.loadPerCpuWarn).toBe(0.5)
+    expect(c.thresholds.loadPerCpuCrit).toBe(0.8)
+  })
+})
+
+describe('platform', () => {
+  test('WSL and unknown systems use the Linux sensors', () => {
+    expect(toPlatform('wsl')).toBe('linux')
+    expect(toPlatform('unknown')).toBe('linux')
+    expect(toPlatform(undefined)).toBe('linux')
+    expect(toPlatform('macos')).toBe('macos')
+    expect(toPlatform('windows')).toBe('windows')
+  })
+
+  test('an empty diskPaths picks the platform default', () => {
+    expect(resolveDiskPaths('', 'linux').paths).toEqual(['/', '/home', '/tmp'])
+    expect(resolveDiskPaths('  ', 'macos').paths).toEqual(['/System/Volumes/Data'])
+    expect(resolveDiskPaths('', 'windows').paths).toEqual([])
+  })
+
+  test('relative paths are dropped on Linux and macOS, with a warning', () => {
+    const r = resolveDiskPaths(' /  data  /srv ', 'linux')
+    expect(r.paths).toEqual(['/', '/srv'])
+    expect(r.warning).toContain('not absolute paths: data')
+  })
+
+  test('Windows takes drive letters and normalises them', () => {
+    const r = resolveDiskPaths('c: D:\\ /tmp', 'windows')
+    expect(r.paths).toEqual(['C:', 'D:'])
+    expect(r.warning).toContain('not drive letters like C:: /tmp')
+  })
+
+  test('Windows samples at most every 30 s', () => {
+    expect(MIN_INTERVAL_SECONDS.windows).toBe(30)
+  })
+})
+
+// The macOS and Windows fixtures below are written from the tools' documented output
+// formats, not captured on a real machine: they pin the parsers, not the platforms.
+describe('macOS parsers', () => {
+  const SYSCTL = [
+    'hw.logicalcpu: 10',
+    'vm.loadavg: { 2.31 2.45 2.60 }',
+    'hw.memsize: 17179869184',
+    'kern.memorystatus_vm_pressure_level: 2',
+  ].join('\n')
+
+  test('reads CPUs, load, memory size and the pressure level', () => {
+    expect(parseSysctl(SYSCTL)).toEqual({ cpus: 10, load1: 2.31, memTotalBytes: 17179869184, memPressure: 'warn' })
+  })
+
+  test('a missing or unknown sysctl value is null, not pressure', () => {
+    const r = parseSysctl('hw.logicalcpu: 8\nkern.memorystatus_vm_pressure_level: 3\n')
+    expect(r).toEqual({ cpus: 8, load1: null, memTotalBytes: null, memPressure: null })
+  })
+
+  test('estimates available memory from vm_stat', () => {
+    const VM_STAT = [
+      'Mach Virtual Memory Statistics: (page size of 16384 bytes)',
+      'Pages free:                               10000.',
+      'Pages wired down:                        100000.',
+      'Pages purgeable:                          10000.',
+      'Anonymous pages:                         300000.',
+      'Pages occupied by compressor:             50000.',
+    ].join('\n')
+    const total = 16 * 1024 ** 3
+    const usedPages = 300000 - 10000 + 100000 + 50000
+    expect(parseVmStatAvailableKiB(VM_STAT, total)).toBe((total - usedPages * 16384) / 1024)
+    expect(parseVmStatAvailableKiB('Pages free: 1.', total)).toBe(null)
+  })
+
+  test('the kernel pressure level becomes a memory finding', () => {
+    const a = assess(calmSample({ memPressure: 'crit' }), THRESHOLDS)
+    expect(a.level).toBe('crit')
+    expect(modelNote(a)).toContain('memory-heavy jobs')
+  })
+})
+
+describe('Windows parser', () => {
+  const JSON_OUT = JSON.stringify({
+    cpus: 8,
+    cpuPercent: 50,
+    queue: 2,
+    memTotalKiB: 16 * GIB_KIB,
+    memFreeKiB: 4 * GIB_KIB,
+    disks: [{ id: 'C:', size: 500 * 1024 ** 3, free: 25 * 1024 ** 3 }],
+  })
+
+  test('estimates load from busy % and the run queue, and reads drives', () => {
+    expect(parseWindows(JSON_OUT)).toEqual({
+      cpus: 8,
+      loadEstimate: 6,
+      memTotalKiB: 16 * GIB_KIB,
+      memAvailableKiB: 4 * GIB_KIB,
+      disks: [{ mount: 'C:', device: 'C:', freeBytes: 25 * 1024 ** 3, usedPercent: 95 }],
+    })
+  })
+
+  test('a single drive written as a bare object is still read', () => {
+    const single = JSON.stringify({ cpus: 4, cpuPercent: 10, queue: 0, memTotalKiB: 100, memFreeKiB: 50, disks: { id: 'D:', size: 100, free: 50 } })
+    expect(parseWindows(single)?.disks.map(d => d.mount)).toEqual(['D:'])
+  })
+
+  test('a missing run queue (perf counters off) still gives a sample', () => {
+    const noQueue = JSON.stringify({ cpus: 4, cpuPercent: 50, queue: null, memTotalKiB: 100, memFreeKiB: 50, disks: [] })
+    expect(parseWindows(noQueue)?.loadEstimate).toBe(2)
+  })
+
+  test('anything else is unreadable, not pressure', () => {
+    expect(parseWindows('')).toBe(null)
+    expect(parseWindows('Get-CimInstance : Access denied')).toBe(null)
+    expect(parseWindows(JSON.stringify({ cpus: 0, cpuPercent: 1, memTotalKiB: 1, memFreeKiB: 1 }))).toBe(null)
+  })
+
+  test('an estimated load is labelled as one', () => {
+    const a = assess(calmSample({ load1: 40, isLoadEstimate: true }), THRESHOLDS)
+    expect(a.summary).toContain('cpu load ~40.0/16 cores')
+  })
+})
+
+describe('smoothLoad', () => {
+  test('the first reading is taken as is', () => {
+    expect(smoothLoad(null, 12, 30_000)).toBe(12)
+  })
+
+  test('a single spike moves the average only part of the way', () => {
+    const after = smoothLoad(2, 40, 30_000)
+    expect(after).toBeGreaterThan(2)
+    expect(after).toBeLessThan(20)
+  })
+})
