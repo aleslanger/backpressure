@@ -1,7 +1,10 @@
+import { atom, update } from 'claude-code'
 import type { EngineInterface, HookFailure, Register, Timer } from 'claude-code'
 
-import { assess, modelNote, signature, statusLine } from './assess'
+import { assess, bandItems, modelNote, signature } from './assess'
 import type { Assessment } from './assess'
+import type { BandItem } from '../types'
+import { registerBand } from './band'
 import { readConfig } from './config'
 import type { Config } from './config'
 import { decide } from './notify'
@@ -14,6 +17,9 @@ import { stabilise } from './stabilise'
 import type { Stable } from './stabilise'
 
 const MAIN_LOOP = 'main'
+
+/** The band's items; band.tsx draws them from the same key. */
+const bandAtom = atom({ plugin: 'backpressure', key: 'band' } as const, [] as BandItem[])
 const MS_PER_SECOND = 1000
 
 /** Per-session working state; a reload starts it over, which at most re-sends one note. */
@@ -30,8 +36,8 @@ type Monitor = {
   told: Map<string, Told>
   timer: Timer | null
   isSampling: boolean
-  /** What the status line shows now; undefined is no entry, as at start. */
-  lastStatus: string | undefined
+  /** The band's items as last written, serialised; '' before the first write. */
+  lastBand: string
 }
 
 const latest = (m: Monitor): Assessment | null => m.stable?.assessment ?? null
@@ -47,9 +53,10 @@ async function refresh($: EngineInterface, m: Monitor): Promise<void> {
   const previous = latest(m)
   m.stable = stabilise(m.stable, assess(sample, m.config.thresholds))
   const current = m.stable.assessment
-  const status = statusLine(current)
-  if (status !== m.lastStatus) $.ui.status(status)
-  m.lastStatus = status
+  const items = bandItems(current)
+  const key = JSON.stringify(items)
+  if (key !== m.lastBand) await update($, bandAtom, () => items)
+  m.lastBand = key
   if (current.level === 'crit' && previous?.level !== 'crit') $.ui.toast(`backpressure: ${current.summary}`)
 }
 
@@ -115,6 +122,8 @@ function logFailure($: EngineInterface, event: string, error: HookFailure, isNex
 }
 
 export const register: Register = (on, options) => {
+  registerBand(on)
+
   const m: Monitor = {
     config: readConfig(options),
     platform: 'linux',
@@ -126,11 +135,13 @@ export const register: Register = (on, options) => {
     told: new Map(),
     timer: null,
     isSampling: false,
-    lastStatus: undefined,
+    lastBand: '',
   }
 
   on('session.start', async ($, e, next) => {
     for (const warning of m.config.warnings) $.ui.log(`backpressure: config: ${warning}`)
+    // The band replaced the plain status line; clear one an earlier version pinned.
+    $.ui.status(undefined)
     await resolvePlatform($, m)
     // Not awaited: a hung df must not hold up the session's start.
     void refreshLogged($, m)
@@ -152,11 +163,17 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     if (e.trigger !== 'precompute' && result.skip === undefined) m.told.delete(e.agentId ?? MAIN_LOOP)
     return result
+  }).catch(($, e, next) => {
+    logFailure($, 'session.compact', next.error, next.called)
+    return next(e)
   })
 
   // A finished subagent no longer needs its record; a resumed one is told afresh.
   on('agent.report', ($, e, next) => {
     m.told.delete(e.agentId)
+    return next(e)
+  }).catch(($, e, next) => {
+    logFailure($, 'agent.report', next.error, next.called)
     return next(e)
   })
 

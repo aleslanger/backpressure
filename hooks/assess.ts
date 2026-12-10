@@ -1,5 +1,7 @@
 // Pure evaluation: a raw sample plus thresholds -> per-resource levels and text.
 
+import type { BandItem } from '../types'
+
 export type Level = 'ok' | 'warn' | 'crit'
 
 export type Psi = { someAvg10: number; fullAvg10: number }
@@ -33,7 +35,14 @@ export type Thresholds = {
   diskFreeGiBCrit: number
 }
 
-export type Finding = { resource: string; level: Level; text: string }
+/** How a finding shows on the resource row: a label, a meter (null: none) and a short value. */
+export type Gauge = { label: string; fraction: number | null; value: string }
+
+/** `text` is what the model reads; `gauge` is what the resource row draws. */
+export type Finding = { resource: string; level: Level; text: string; gauge: Gauge }
+
+const PERCENT = 100
+const pct = (fraction: number): string => `${Math.round(fraction * PERCENT)}%`
 
 export type Assessment = { level: Level; findings: readonly Finding[]; summary: string }
 
@@ -58,8 +67,13 @@ const assessCpu = (s: Sample, t: Thresholds): Finding | null => {
   if (s.cpus === null || s.load1 === null) return null
   const perCpu = s.load1 / s.cpus
   const level = above(perCpu, t.loadPerCpuWarn, t.loadPerCpuCrit)
-  const label = s.isLoadEstimate ? 'cpu load ~' : 'cpu load '
-  return { resource: 'cpu', level, text: `${label}${s.load1.toFixed(1)}/${s.cpus} cores` }
+  const approx = s.isLoadEstimate ? '~' : ''
+  return {
+    resource: 'cpu',
+    level,
+    text: `cpu load ${approx}${s.load1.toFixed(1)}/${s.cpus} cores`,
+    gauge: { label: 'CPU', fraction: perCpu, value: `${approx}${pct(perCpu)}` },
+  }
 }
 
 const assessMemoryAvailable = (s: Sample, t: Thresholds): Finding | null => {
@@ -69,6 +83,7 @@ const assessMemoryAvailable = (s: Sample, t: Thresholds): Finding | null => {
     resource: 'memory:available',
     level: below(availPercent, t.memAvailablePercentWarn, t.memAvailablePercentCrit),
     text: `memory ${fmtGiB(s.memAvailableKiB * 1024)} available (${availPercent.toFixed(0)}%)`,
+    gauge: { label: 'RAM', fraction: 1 - availPercent / PERCENT, value: pct(1 - availPercent / PERCENT) },
   }
 }
 
@@ -79,6 +94,7 @@ const assessMemoryPsi = (s: Sample, t: Thresholds): Finding | null => {
     resource: 'memory:psi',
     level: psiLevel(s.psiMemory, t),
     text: `memory stall ${someAvg10.toFixed(0)}% some, ${fullAvg10.toFixed(0)}% full`,
+    gauge: { label: 'RAM stall', fraction: someAvg10 / PERCENT, value: pct(someAvg10 / PERCENT) },
   }
 }
 
@@ -87,12 +103,23 @@ const PRESSURE_NAME: Readonly<Record<Level, string>> = { ok: 'normal', warn: 'wa
 const assessMemoryPressure = (s: Sample): Finding | null =>
   s.memPressure === null
     ? null
-    : { resource: 'memory:pressure', level: s.memPressure, text: `kernel memory pressure: ${PRESSURE_NAME[s.memPressure]}` }
+    : {
+        resource: 'memory:pressure',
+        level: s.memPressure,
+        text: `kernel memory pressure: ${PRESSURE_NAME[s.memPressure]}`,
+        gauge: { label: 'RAM pressure', fraction: null, value: PRESSURE_NAME[s.memPressure] },
+      }
 
 const assessIo = (s: Sample, t: Thresholds): Finding | null => {
   if (s.psiIo === null) return null
   const level = psiLevel(s.psiIo, t)
-  return { resource: 'io', level, text: `disk I/O stall ${s.psiIo.someAvg10.toFixed(0)}%` }
+  const stall = s.psiIo.someAvg10 / PERCENT
+  return {
+    resource: 'io',
+    level,
+    text: `disk I/O stall ${pct(stall)}`,
+    gauge: { label: 'IO stall', fraction: stall, value: pct(stall) },
+  }
 }
 
 const assessDisk = (d: Disk, t: Thresholds): Finding => {
@@ -101,7 +128,12 @@ const assessDisk = (d: Disk, t: Thresholds): Finding => {
   const byPercent = above(d.usedPercent, t.diskUsedPercentWarn, t.diskUsedPercentCrit)
   const isUnderFloor = d.freeBytes / GIB <= t.diskFreeGiBCrit
   const level: Level = byPercent === 'warn' && isUnderFloor ? 'crit' : byPercent
-  return { resource: `disk:${d.mount}`, level, text: `disk ${d.mount} ${d.usedPercent}% used (${fmtGiB(d.freeBytes)} free)` }
+  return {
+    resource: `disk:${d.mount}`,
+    level,
+    text: `disk ${d.mount} ${d.usedPercent}% used (${fmtGiB(d.freeBytes)} free)`,
+    gauge: { label: `Disk ${d.mount}`, fraction: d.usedPercent / PERCENT, value: `${d.usedPercent}%` },
+  }
 }
 
 const ADVICE: Record<string, string> = {
@@ -130,12 +162,13 @@ export const assess = (s: Sample, t: Thresholds): Assessment =>
 export const signature = (a: Assessment): string =>
   a.findings.filter(f => f.level !== 'ok').map(f => `${f.resource}=${f.level}`).sort().join(',')
 
-export const statusLine = (a: Assessment): string | undefined => {
-  if (a.level === 'ok') return undefined
-  const icon = a.level === 'crit' ? '⛔' : '⚠'
-  const parts = a.findings.filter(f => f.level !== 'ok').map(f => f.text)
-  return `${icon} ${parts.join(' · ')}`
-}
+/** Always on the band, calm or not: CPU, memory and every watched disk. Stall sensors appear only under pressure. */
+const isHeadline = (resource: string): boolean =>
+  resource === 'cpu' || resource === 'memory:available' || resource === 'memory:pressure' || resource.startsWith('disk:')
+
+/** What the band shows: the headline resources at all times, plus anything else under pressure. */
+export const bandItems = (a: Assessment): BandItem[] =>
+  a.findings.filter(f => f.level !== 'ok' || isHeadline(f.resource)).map(f => ({ level: f.level, ...f.gauge }))
 
 export const modelNote = (a: Assessment): string => {
   if (a.level === 'ok') {

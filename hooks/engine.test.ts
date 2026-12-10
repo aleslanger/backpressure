@@ -77,12 +77,30 @@ const fakeEngine = (on: On, options: FakeOptions): ReturnType<typeof mock.clock>
 
 const SUMMARY = { role: 'user' as const, text: 'summary', toolUses: [] }
 
+const BAND = { plugin: 'backpressure', component: 'AbovePrompt', props: {
+    hasSurvey: false,
+    isCollapsed: false,
+    isWorking: false,
+    maxRows: 3,
+    bodyColumns: 120,
+    scroll: { offset: 0, bodyRows: 3 },
+    view: {},
+  },
+} as const
+
+/** The terminal's status line site; `text` is the person's own statusLine command output. */
+const STATUS_LINE = {
+  plugin: 'backpressure',
+  component: 'StatusLine',
+  surface: 'terminal',
+  props: { text: 'my status', isManaged: false, isWorking: false, maxRows: 3, columns: 120 },
+} as const
+
 const SAMPLE_INTERVAL_MS = 15_000
 const REMIND_MS = 10 * 60_000
 
-test('a full disk reaches the main loop and a subagent once each, and the status line', async ($, on) => {
-  const statuses: (string | undefined)[] = []
-  fakeEngine(on, { df: () => DF_FULL, statuses })
+test('a full disk reaches the main loop and a subagent once each, and the band shows it in red', async ($, on) => {
+  fakeEngine(on, { df: () => DF_FULL })
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
@@ -93,10 +111,16 @@ test('a full disk reaches the main loop and a subagent once each, and the status
   expect(main1.context?.join('\n')).toContain('disk / 98% used')
   expect(main2.context).toBe(undefined)
   expect(sub1.context?.join('\n')).toContain('CRIT')
-  expect(statuses.at(-1)).toContain('disk / 98% used')
+  // The terminal draws the row above the status line, the desktop above the prompt.
+  for (const ui of [await $.ui.mount(STATUS_LINE), await $.ui.mount({ ...BAND, surface: 'desktop' })]) {
+    expect((await ui.find({ type: 'Text', text: /^98%$/ }))?.props.color).toBe('error')
+    expect((await ui.find({ type: 'Text', text: /⛔/ }))?.props.color).toBe('error')
+    expect((await ui.find({ type: 'Text', text: /^13%$/ }))?.props.color).toBe('success')
+    await ui.unmount()
+  }
 })
 
-test('a calm machine adds nothing and clears the status line', async ($, on) => {
+test('a calm machine adds nothing to the model; the band shows CPU, memory and disk in green and clears the old status line', async ($, on) => {
   const statuses: (string | undefined)[] = []
   fakeEngine(on, { df: () => DF_CALM, statuses })
 
@@ -104,7 +128,22 @@ test('a calm machine adds nothing and clears the status line', async ($, on) => 
   const result = await $.tool.call({ tool: 'Read', file_path: '/x' })
 
   expect(result.context).toBe(undefined)
-  expect(statuses.at(-1)).toBe(undefined)
+  expect(statuses).toEqual([undefined])
+  const ui = await $.ui.mount(STATUS_LINE)
+  expect((await ui.find({ type: 'Text', text: /RAM/ }))?.text).toBe('RAM ')
+  expect((await ui.find({ type: 'Text', text: /Disk/ }))?.text).toBe('Disk / ')
+  expect((await ui.find({ type: 'Text', text: /^50%$/ }))?.props.color).toBe('success')
+  expect(await ui.find({ type: 'Text', text: /⚠|⛔/ })).toBe(undefined)
+  await ui.unmount()
+})
+
+test('the band stays out of the way of a survey', async ($, on) => {
+  fakeEngine(on, { df: () => DF_FULL })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop', props: { ...BAND.props, hasSurvey: true } })
+  expect(await ui.find({ type: 'Text', text: /CPU/ })).toBe(undefined)
+  await ui.unmount()
 })
 
 test('recovery is told on the next sample; a steady critical state is re-told after the reminder', async ($, on) => {
@@ -239,15 +278,19 @@ test('a failing df is logged once, and the disk it covered is kept as last read'
   expect(note).toContain('sensor unavailable')
 })
 
-test('an unchanged status is not written again', async ($, on) => {
-  const statuses: (string | undefined)[] = []
-  const clock = fakeEngine(on, { df: () => DF_FULL, statuses })
+test('an unchanged band is not written again', async ($, on) => {
+  const clock = fakeEngine(on, { df: () => DF_FULL })
+  let writes = 0
+  on('state.set', (_, e, next) => {
+    writes += 1
+    return next(e)
+  })
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await clock.advance(SAMPLE_INTERVAL_MS)
   await clock.advance(SAMPLE_INTERVAL_MS)
 
-  expect(statuses).toHaveLength(1)
+  expect(writes).toBe(1)
 })
 
 // Platform outputs below are written from documented formats, not captured on macOS or Windows.
@@ -340,4 +383,62 @@ test('after a compaction the compacted loop is told again; a precompute or a ski
 
   await $.session.compact({ trigger: 'auto', agentId: 'sub-1', messages: [SUMMARY] })
   expect(await isTold('sub-1')).toBe(true)
+})
+
+test('terminal: the row sits above the person\'s own status line, not above the prompt', async ($, on) => {
+  fakeEngine(on, { df: () => DF_CALM })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  // The first sample runs unawaited at start; a tool call lets it settle.
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+
+  const status = await $.ui.mount(STATUS_LINE)
+  const drawn = JSON.stringify(await status.drawn())
+  expect(drawn.indexOf('"CPU "')).toBeGreaterThan(-1)
+  expect(drawn.indexOf('"type":"engine"')).toBeGreaterThan(drawn.indexOf('"CPU "'))
+  await status.unmount()
+
+  const above = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await above.find({ type: 'Text', text: /CPU/ })).toBe(undefined)
+  await above.unmount()
+})
+
+test('terminal: with no row to spare the status line is left as it is', async ($, on) => {
+  fakeEngine(on, { df: () => DF_CALM })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  // The first sample runs unawaited at start; a tool call lets it settle.
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+
+  const status = await $.ui.mount({ ...STATUS_LINE, props: { ...STATUS_LINE.props, maxRows: 0 } })
+  expect(await status.find({ type: 'Text', text: /CPU/ })).toBe(undefined)
+  await status.unmount()
+})
+
+test('terminal: one blank row separates the resource row from the status line when there is room', async ($, on) => {
+  fakeEngine(on, { df: () => DF_CALM })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+
+  const roomy = await $.ui.mount(STATUS_LINE)
+  expect(JSON.stringify(await roomy.drawn())).toContain('"marginBottom":1')
+  await roomy.unmount()
+
+  const tight = await $.ui.mount({ ...STATUS_LINE, props: { ...STATUS_LINE.props, maxRows: 1 } })
+  const drawn = JSON.stringify(await tight.drawn())
+  expect(drawn).toContain('"CPU "')
+  expect(drawn).not.toContain('marginBottom')
+  await tight.unmount()
+})
+
+test('terminal: a narrow footer wraps the row onto more lines above the status line', async ($, on) => {
+  fakeEngine(on, { df: () => DF_CALM })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+
+  const ui = await $.ui.mount({ ...STATUS_LINE, props: { ...STATUS_LINE.props, maxRows: 5, columns: 30 } })
+  const drawn = JSON.stringify(await ui.drawn())
+  // Each wrapped line is its own Box; every meter survives the wrap.
+  expect(drawn.match(/"(CPU|RAM|Disk \/) "/g)?.length).toBe(3)
+  expect(drawn.match(/░/g)?.length).toBeGreaterThan(0)
+  expect(drawn).not.toContain(' │ ')
+  await ui.unmount()
 })

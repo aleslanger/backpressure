@@ -10,7 +10,9 @@ backpressure: this machine is under resource pressure (WARN). Other agents share
 Please: avoid large downloads, builds, caches and docker images; do not delete files to free space without asking the user.
 ```
 
-Claude Code displays active alerts in the status line and shows a toast when the overall state becomes critical.
+![The Backpressure row: CPU, RAM and two disks with coloured meters, the root disk in yellow at 91%](docs/band.png)
+
+A coloured row always shows CPU load, memory in use and each watched disk, each with a small meter, and adds I/O or memory stalls when they occur. Green is normal, yellow a warning (⚠), red critical (⛔), in the theme's own colours. CPU is load per core, so it can pass 100% when work queues up. In the terminal the row sits under the prompt, directly above your own status line, which stays as it is; in the desktop app, which has no status line, it sits above the prompt. Where the window is too narrow, whole items wrap onto the next line; only when there are no rows left for that do the meters give way to the bare numbers. A toast appears when the overall state becomes critical. Agents are told only about resources under pressure.
 
 ## Quick start
 
@@ -52,7 +54,7 @@ In a container with a CPU quota, load is divided by the host's CPU count rather 
 - **Sampling** runs once at session start and then every 15 seconds by default. Windows runs PowerShell for each sample, so its minimum interval is 30 seconds. Each Claude Code session runs its own sampler and shares those readings with its subagents.
 - **Agent notes** use the latest sample. The main agent can receive a note with your next prompt, and the main agent and subagents can receive one with a tool result. Each receives a note when it first encounters pressure, when a monitored resource changes severity, and when resources return to normal. While the overall state remains critical, reminders are eligible every 10 minutes and arrive on the next prompt or tool result for that agent.
 - **Recovery** is tracked per resource. Escalations take effect on the first sample. Leaving critical requires three consecutive readings below critical, and clearing an alert requires three consecutive normal readings. At the default 15-second interval, three readings span about 30 seconds from the first to the third.
-- **Missing readings** are logged when detected. If a sensor already had an active alert, the status line keeps its last reading and marks it as unavailable. Recovery requires fresh readings.
+- **Missing readings** are logged when detected. If a sensor already had an active alert, the row keeps its last reading and marks it `(stale)`. Recovery requires fresh readings.
 - **Compaction** can summarize earlier notes away. After `/compact` or an automatic compaction, the compacted agent, main or subagent, receives the current state again with its next prompt or tool result.
 
 This applies to interactive sessions and `claude -p` runs that load Backpressure, including their subagents.
@@ -101,6 +103,8 @@ make check
 | Code | Responsibility |
 | --- | --- |
 | [Hook registration](hooks/register.ts) | Starts the sampler, updates the Claude Code UI, and delivers notes. |
+| [Band](hooks/band.tsx) | Draws the coloured row above the status line (terminal) or the prompt (desktop). |
+| [Meter](hooks/meter.ts) | Meters, item widths and wrapping the row into lines. |
 | [Sampling](hooks/sample.ts) and [platform defaults](hooks/platform.ts) | Select platform-specific sensors, disk paths, and sampling limits. |
 | [Assessment](hooks/assess.ts) and [recovery](hooks/stabilise.ts) | Turn readings into alerts and confirm when a resource has recovered. |
 | [Notifications](hooks/notify.ts) and [configuration](hooks/config.ts) | Track what each agent has been told and validate settings. |

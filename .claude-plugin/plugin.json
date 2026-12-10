@@ -8,6 +8,7 @@
   "homepage": "https://github.com/aleslanger/backpressure",
   "repository": "https://github.com/aleslanger/backpressure",
   "license": "MIT",
+  "types": "./types/index.d.ts",
   "userConfig": {
     "intervalSeconds": {
       "type": "number",

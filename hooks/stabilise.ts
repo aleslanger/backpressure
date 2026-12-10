@@ -32,7 +32,7 @@ export const stabilise = (prev: Stable | null, raw: Assessment): Stable => {
   for (const [resource, { finding }] of prev?.held ?? []) {
     if (held.has(resource) || finding.level === 'ok') continue
     held.set(resource, { finding, belowCriticalStreak: 0, normalStreak: 0 })
-    findings.push({ ...finding, text: `${finding.text} (sensor unavailable, last reading)` })
+    findings.push({ ...finding, text: `${finding.text} (sensor unavailable, last reading)`, gauge: { ...finding.gauge, value: `${finding.gauge.value} (stale)` } })
   }
   return { held, assessment: fromFindings(findings) }
 }

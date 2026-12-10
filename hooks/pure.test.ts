@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { assess, modelNote, signature, statusLine } from './assess'
+import { assess, bandItems, modelNote, signature } from './assess'
 import type { Sample } from './assess'
 import { DEFAULTS, readConfig } from './config'
 import { decide } from './notify'
@@ -8,6 +8,7 @@ import { parseCpuList, parseDf, parseLoadavg, parseMeminfo, parsePsi } from './p
 import { parseSysctl, parseVmStatAvailableKiB } from './parse-macos'
 import { parseWindows } from './parse-windows'
 import { MIN_INTERVAL_SECONDS, resolveDiskPaths, toPlatform } from './platform'
+import { METER_CELLS, meter, rowLines, rowWidth } from './meter'
 import { smoothLoad } from './smooth'
 import { RECOVERY_SAMPLES, stabilise } from './stabilise'
 import type { Stable } from './stabilise'
@@ -105,13 +106,39 @@ describe('parse', () => {
 })
 
 describe('assess', () => {
-  test('a calm machine is ok with no status line', () => {
+  test('a calm machine is ok and its band shows CPU, memory and disks', () => {
     const a = assess(calmSample(), THRESHOLDS)
     expect(a.level).toBe('ok')
-    expect(statusLine(a)).toBe(undefined)
+    expect(bandItems(a)).toEqual([
+      { level: 'ok', label: 'CPU', fraction: 2 / 16, value: '13%' },
+      { level: 'ok', label: 'RAM', fraction: 0.5, value: '50%' },
+      { level: 'ok', label: 'Disk /', fraction: 0.5, value: '50%' },
+    ])
     expect(signature(a)).toBe('')
   })
 
+
+  test('the band marks each resource under pressure by its level', () => {
+    const disk = { mount: '/', device: '/dev/a', usedPercent: 98, freeBytes: 18 * 1024 ** 3 }
+    const a = assess(calmSample({ load1: 20, disks: [disk] }), THRESHOLDS)
+    expect(bandItems(a)).toEqual([
+      { level: 'warn', label: 'CPU', fraction: 20 / 16, value: '125%' },
+      { level: 'ok', label: 'RAM', fraction: 0.5, value: '50%' },
+      { level: 'crit', label: 'Disk /', fraction: 0.98, value: '98%' },
+    ])
+  })
+
+  test('a quiet stall sensor stays off the band; a calm disk stays on it', () => {
+    const labels = bandItems(assess(calmSample(), THRESHOLDS)).map(i => i.label)
+    expect(labels).not.toContain('RAM stall')
+    expect(labels).not.toContain('IO stall')
+    expect(labels).toContain('Disk /')
+  })
+
+  test('with no readings at all the band is empty', () => {
+    const none = calmSample({ cpus: null, memTotalKiB: null, psiMemory: null, psiIo: null, disks: [] })
+    expect(bandItems(assess(none, THRESHOLDS))).toEqual([])
+  })
 
   test('disk at 96% warns, at 98% is critical', () => {
     const warnDisk = { mount: '/', device: '/dev/a', usedPercent: 96, freeBytes: 18 * 1024 ** 3 }
@@ -199,7 +226,8 @@ describe('stabilise', () => {
     const beforeFailure = stabilise(stabilise(stabilise(null, full), calm), calm)
     let stable = stabilise(beforeFailure, missing)
     expect(signature(stable.assessment)).toBe(signature(full))
-    expect(statusLine(stable.assessment)).toContain('unavailable')
+    expect(bandItems(stable.assessment)).toContainEqual({ level: 'crit', label: 'Disk /', fraction: 0.5, value: '50% (stale)' })
+    expect(modelNote(stable.assessment)).toContain('unavailable')
     for (let i = 0; i < RECOVERY_SAMPLES - 1; i++) stable = stabilise(stable, calm)
     expect(stable.assessment.level).toBe('crit')
     expect(stabilise(stable, calm).assessment.level).toBe('ok')
@@ -413,6 +441,7 @@ describe('Windows parser', () => {
   test('an estimated load is labelled as one', () => {
     const a = assess(calmSample({ load1: 40, isLoadEstimate: true }), THRESHOLDS)
     expect(a.summary).toContain('cpu load ~40.0/16 cores')
+    expect(bandItems(a)[0]?.value).toBe('~250%')
   })
 })
 
@@ -425,5 +454,71 @@ describe('smoothLoad', () => {
     const after = smoothLoad(2, 40, 30_000)
     expect(after).toBeGreaterThan(2)
     expect(after).toBeLessThan(20)
+  })
+})
+
+describe('meter', () => {
+  test('fills whole cells, then one partial eighth, then leaves the track', () => {
+    expect(meter(0, 6)).toEqual({ filled: '', track: '░░░░░░' })
+    expect(meter(0.5, 6)).toEqual({ filled: '███', track: '░░░' })
+    expect(meter(0.91, 6)).toEqual({ filled: '█████▌', track: '' })
+    expect(meter(1, 6)).toEqual({ filled: '██████', track: '' })
+  })
+
+  test('clamps out-of-range and non-finite fractions', () => {
+    expect(meter(2.5, 4)).toEqual({ filled: '████', track: '' })
+    expect(meter(-1, 4)).toEqual({ filled: '', track: '░░░░' })
+    expect(meter(Number.NaN, 4)).toEqual({ filled: '', track: '░░░░' })
+  })
+
+  test('meters make the row wider', () => {
+    const items = [
+      { level: 'ok' as const, label: 'CPU', fraction: 0.3, value: '30%' },
+      { level: 'warn' as const, label: 'Disk /', fraction: 0.91, value: '91%' },
+    ]
+    expect(rowWidth(items, true)).toBe(rowWidth(items, false) + 2 * (METER_CELLS + 1))
+  })
+})
+
+describe('rowLines', () => {
+  const disk = { level: 'warn' as const, label: 'Disk /', fraction: 0.91, value: '91%' }
+  const cpu = { level: 'ok' as const, label: 'CPU', fraction: 0.5, value: '50%' }
+
+  test('a warning item: mark, plain label, coloured fill, dim track, coloured value', () => {
+    expect(rowLines([cpu, disk], 200, 1)).toEqual([[
+      { text: 'CPU ', tone: 'plain' },
+      { text: '███', tone: 'ok' },
+      { text: '░░░ ', tone: 'dim' },
+      { text: '50%', tone: 'ok' },
+      { text: ' │ ', tone: 'dim' },
+      { text: '⚠ ', tone: 'warn' },
+      { text: 'Disk / ', tone: 'plain' },
+      { text: '█████▌', tone: 'warn' },
+      { text: ' ', tone: 'dim' },
+      { text: '91%', tone: 'warn' },
+    ]])
+  })
+
+  const texts = (lines: { text: string }[][]): string[] => lines.map(line => line.map(r => r.text).join(''))
+
+  test('a narrow row wraps whole items onto the next line, meters kept', () => {
+    expect(texts(rowLines([cpu, disk], 20, 2))).toEqual(['CPU ███░░░ 50%', '⚠ Disk / █████▌ 91%'])
+  })
+
+  test('an item wider than the row still gets a line of its own', () => {
+    expect(texts(rowLines([cpu, disk], 10, 2))).toEqual(['CPU ███░░░ 50%', '⚠ Disk / █████▌ 91%'])
+  })
+
+  test('with no row to wrap onto, the meters go and the numbers stay on one line', () => {
+    expect(texts(rowLines([cpu, disk], 23, 1))).toEqual(['CPU 50% │ ⚠ Disk / 91%'])
+  })
+
+  test('items that fit no row join the last one, for the terminal to cut at its edge', () => {
+    expect(texts(rowLines([cpu, disk, cpu], 12, 2))).toEqual(['CPU 50%', '⚠ Disk / 91% │ CPU 50%'])
+  })
+
+  test('an item without a meter shows its value only', () => {
+    const pressure = { level: 'ok' as const, label: 'RAM pressure', fraction: null, value: 'normal' }
+    expect(texts(rowLines([pressure], 200, 1))).toEqual(['RAM pressure normal'])
   })
 })
