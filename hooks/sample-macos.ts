@@ -1,10 +1,10 @@
 // macOS: one `sysctl` for CPU, load, memory size and the kernel's memory-pressure level,
-// `vm_stat` for an estimate of available memory, and `df`. There is no I/O stall metric.
+// `top` for how busy the CPUs are, `vm_stat` for an estimate of available memory, and `df`. There is no I/O stall metric.
 
 import type { EngineInterface } from 'claude-code'
 
 import type { Sample } from './assess'
-import { SYSCTL_KEYS, parseSysctl, parseVmStatAvailableKiB } from './parse-macos'
+import { SYSCTL_KEYS, parseSysctl, parseTopCpuBusyPercent, parseVmStatAvailableKiB } from './parse-macos'
 import type { MacSysctl } from './parse-macos'
 import { describe, emptySample, errorsOf, readDisks } from './sample-common'
 import type { Read } from './sample-common'
@@ -39,8 +39,26 @@ async function readVmStat($: EngineInterface): Promise<Read<string>> {
   }
 }
 
+// macOS load counts runnable threads, which pile up after boot or wake far beyond what the
+// CPUs are doing (1-minute load ~105 on 10 cores), so the meter needs a measured busy %.
+async function readTopCpu($: EngineInterface): Promise<Read<number>> {
+  try {
+    // Two samples a second apart: the first one covers the time since boot.
+    const ran = await $.process.run(['/usr/bin/top', '-l', '2', '-n', '0', '-s', '1'], { env: { LC_ALL: 'C' }, timeoutMs: TOOL_TIMEOUT_MS })
+    const value = parseTopCpuBusyPercent(ran.stdout)
+    return { value, error: value === null ? 'top: no CPU usage line' : null }
+  } catch (e) {
+    return { value: null, error: `top: ${describe(e)}` }
+  }
+}
+
 export async function takeMacSample($: EngineInterface, diskPaths: readonly string[]): Promise<Sample> {
-  const [sysctl, vmStat, disks] = await Promise.all([readSysctl($), readVmStat($), readDisks($, '/bin/df', diskPaths)])
+  const [sysctl, top, vmStat, disks] = await Promise.all([
+    readSysctl($),
+    readTopCpu($),
+    readVmStat($),
+    readDisks($, '/bin/df', diskPaths),
+  ])
   const memTotalBytes = sysctl.value?.memTotalBytes ?? null
   const available = memTotalBytes === null || vmStat.value === null ? null : parseVmStatAvailableKiB(vmStat.value, memTotalBytes)
   const vmStatError = vmStat.value !== null && memTotalBytes !== null && available === null ? ['vm_stat: unrecognised format'] : []
@@ -48,10 +66,11 @@ export async function takeMacSample($: EngineInterface, diskPaths: readonly stri
     ...emptySample(),
     cpus: sysctl.value?.cpus ?? null,
     load1: sysctl.value?.load1 ?? null,
+    cpuBusyPercent: top.value,
     memTotalKiB: memTotalBytes === null || available === null ? null : memTotalBytes / KIB,
     memAvailableKiB: available,
     memPressure: sysctl.value?.memPressure ?? null,
     disks: disks.value ?? [],
-    errors: [...errorsOf([sysctl, vmStat, disks]), ...vmStatError],
+    errors: [...errorsOf([sysctl, top, vmStat, disks]), ...vmStatError],
   }
 }

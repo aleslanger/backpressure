@@ -48,6 +48,13 @@ export const parseSysctl = (text: string): MacSysctl => {
   }
 }
 
+/** `top -l 2 -n 0`: the last "CPU usage: … % idle" line (the first covers time since boot), as busy %. */
+export const parseTopCpuBusyPercent = (text: string): number | null => {
+  const idle = [...text.matchAll(/^CPU usage:.*?([\d.]+)% idle/gm)].at(-1)?.[1]
+  const n = idle === undefined ? Number.NaN : 100 - Number.parseFloat(idle)
+  return Number.isFinite(n) && n >= 0 && n <= 100 ? n : null
+}
+
 /**
  * An estimate of available memory in KiB, the way Activity Monitor counts "used":
  * app memory (anonymous minus purgeable) + wired + compressed. Null when a line is missing.

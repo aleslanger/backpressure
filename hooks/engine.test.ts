@@ -302,8 +302,9 @@ const MAC_VM_STAT = [
   'Anonymous pages: 200000.',
   'Pages occupied by compressor: 0.',
 ].join('\n')
+const MAC_TOP = 'CPU usage: 50.0% user, 10.0% sys, 40.0% idle \nCPU usage: 10.0% user, 10.0% sys, 80.0% idle \n'
 
-test('macOS: sysctl, vm_stat and /bin/df on the data volume; kernel pressure reaches the model', async ($, on) => {
+test('macOS: sysctl, top, vm_stat and /bin/df on the data volume; kernel pressure reaches the model', async ($, on) => {
   const ran: (readonly string[])[] = []
   const logs: string[] = []
   fakeEngine(on, {
@@ -311,13 +312,13 @@ test('macOS: sysctl, vm_stat and /bin/df on the data volume; kernel pressure rea
     ran,
     logs,
     df: () => `${DF_HEADER}/dev/disk3s5 970000000 400000000 570000000 42% /System/Volumes/Data\n`,
-    run: argv => (argv[0] === '/usr/sbin/sysctl' ? MAC_SYSCTL : MAC_VM_STAT),
+    run: argv => (argv[0] === '/usr/sbin/sysctl' ? MAC_SYSCTL : argv[0] === '/usr/bin/top' ? MAC_TOP : MAC_VM_STAT),
   })
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   const note = (await $.tool.call({ tool: 'Bash', command: 'ls' })).context?.join('\n')
 
-  expect(ran.map(a => a[0])).toEqual(expect.arrayContaining(['/usr/sbin/sysctl', '/usr/bin/vm_stat', '/bin/df']))
+  expect(ran.map(a => a[0])).toEqual(expect.arrayContaining(['/usr/sbin/sysctl', '/usr/bin/top', '/usr/bin/vm_stat', '/bin/df']))
   expect(ran.find(a => a[0] === '/bin/df')).toEqual(['/bin/df', '-kP', '/System/Volumes/Data'])
   expect(note).toContain('kernel memory pressure: critical')
   expect(logs.join('\n')).not.toContain('/proc')
