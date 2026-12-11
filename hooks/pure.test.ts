@@ -5,7 +5,7 @@ import type { Sample } from './assess'
 import { DEFAULTS, readConfig } from './config'
 import { decide } from './notify'
 import { parseCpuList, parseDf, parseLoadavg, parseMeminfo, parsePsi } from './parse'
-import { parseSysctl, parseVmStatAvailableKiB } from './parse-macos'
+import { parseSysctl, parseTopCpuBusyPercent, parseVmStatAvailableKiB } from './parse-macos'
 import { parseWindows } from './parse-windows'
 import { MIN_INTERVAL_SECONDS, resolveDiskPaths, toPlatform } from './platform'
 import { METER_CELLS, meter, rowLines, rowWidth } from './meter'
@@ -20,6 +20,7 @@ const calmSample = (over: Partial<Sample> = {}): Sample => ({
   cpus: 16,
   load1: 2,
   isLoadEstimate: false,
+  cpuBusyPercent: null,
   memTotalKiB: 32 * GIB_KIB,
   memAvailableKiB: 16 * GIB_KIB,
   psiMemory: { someAvg10: 0, fullAvg10: 0 },
@@ -393,6 +394,25 @@ describe('macOS parsers', () => {
     const usedPages = 300000 - 10000 + 100000 + 50000
     expect(parseVmStatAvailableKiB(VM_STAT, total)).toBe((total - usedPages * 16384) / 1024)
     expect(parseVmStatAvailableKiB('Pages free: 1.', total)).toBe(null)
+  })
+
+  test('reads CPU busy % from the second top sample, not the one since boot', () => {
+    const TOP = [
+      'Load Avg: 4.74, 10.54, 22.28 ',
+      'CPU usage: 40.0% user, 20.0% sys, 40.0% idle ',
+      'Load Avg: 4.74, 10.54, 22.28 ',
+      'CPU usage: 14.00% user, 10.00% sys, 76.00% idle ',
+    ].join('\n')
+    expect(parseTopCpuBusyPercent(TOP)).toBe(24)
+    expect(parseTopCpuBusyPercent('Load Avg: 1, 1, 1')).toBe(null)
+  })
+
+  test('the CPU meter shows the measured busy %, the level still follows load', () => {
+    const a = assess(calmSample({ cpus: 10, load1: 105.3, cpuBusyPercent: 100 }), THRESHOLDS)
+    expect(a.level).toBe('crit')
+    expect(a.summary).toContain('cpu load 105.3/10 cores')
+    expect(bandItems(a)[0]?.value).toBe('100%')
+    expect(bandItems(assess(calmSample({ cpuBusyPercent: 24.1 }), THRESHOLDS))[0]?.value).toBe('24%')
   })
 
   test('the kernel pressure level becomes a memory finding', () => {

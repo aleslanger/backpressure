@@ -13,6 +13,8 @@ export type Sample = {
   load1: number | null
   /** True where load1 is derived from CPU busy % and the run queue (Windows), not a kernel average. */
   isLoadEstimate: boolean
+  /** CPU busy % measured over the last second where load is a poor stand-in for it (macOS); null elsewhere. */
+  cpuBusyPercent: number | null
   memTotalKiB: number | null
   memAvailableKiB: number | null
   psiMemory: Psi | null
@@ -72,7 +74,11 @@ const assessCpu = (s: Sample, t: Thresholds): Finding | null => {
     resource: 'cpu',
     level,
     text: `cpu load ${approx}${s.load1.toFixed(1)}/${s.cpus} cores`,
-    gauge: { label: 'CPU', fraction: perCpu, value: `${approx}${pct(perCpu)}` },
+    // The level stays on load (work queued); the meter shows how busy the CPUs are where that is measured.
+    gauge:
+      s.cpuBusyPercent === null
+        ? { label: 'CPU', fraction: perCpu, value: `${approx}${pct(perCpu)}` }
+        : { label: 'CPU', fraction: s.cpuBusyPercent / PERCENT, value: pct(s.cpuBusyPercent / PERCENT) },
   }
 }
 
