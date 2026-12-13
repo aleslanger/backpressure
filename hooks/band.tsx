@@ -30,11 +30,14 @@ export const registerBand = (on: On): void => {
     const spare = e.props.maxRows - textRows(e.props.text)
     const lines = rowLines(items, e.props.columns, Math.max(1, spare))
     // A blank row parts the resource row from the status line where one is left over.
-    const gap = spare > lines.length ? { marginBottom: 1 } : {}
+    const hasGap = spare > lines.length
+    const gap = hasGap ? { marginBottom: 1 } : {}
+    // A wrapped row is also set off from above, when a row is left for it.
+    const top = lines.length > 1 && spare > lines.length + (hasGap ? 1 : 0) ? { marginTop: 1 } : {}
     const { Box, Text } = $.ui.resolve(e)
     return (
       <Box flexDirection="column">
-        <Box flexDirection="column" {...gap}>
+        <Box flexDirection="column" {...gap} {...top}>
           {lines.map(line => (
             <Box>
               {line.map(run => (
@@ -55,9 +58,11 @@ export const registerBand = (on: On): void => {
     if (items.length === 0) return next(e)
 
     const { Box, Text } = $.ui.resolve(e)
+    const lines = rowLines(items, e.props.bodyColumns, Math.max(1, e.props.maxRows))
+    const top = lines.length > 1 && e.props.maxRows > lines.length ? { marginTop: 1 } : {}
     return (
-      <Box flexDirection="column">
-        {rowLines(items, e.props.bodyColumns, Math.max(1, e.props.maxRows)).map(line => (
+      <Box flexDirection="column" {...top}>
+        {lines.map(line => (
           <Box>
             {line.map(run => (
               <Text {...style(run)}>{run.text}</Text>

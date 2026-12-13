@@ -39,7 +39,8 @@ type FakeOptions = {
 const fakeEngine = (on: On, options: FakeOptions): ReturnType<typeof mock.clock> => {
   const clock = mock.clock(on)
   on('fs.read', (_, e) => {
-    const text = FILES[e.path]
+    // A Windows host hands Linux paths back as `C:\proc\loadavg`; read them as `/proc/loadavg`.
+    const text = FILES[e.path.replace(/^[A-Za-z]:/, '').replaceAll('\\', '/')]
     if (text === undefined) throw new Error(`ENOENT ${e.path}`)
     return { value: text }
   })

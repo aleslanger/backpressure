@@ -36,7 +36,7 @@ On Windows, run `bash install.sh` from Git Bash. The script validates the mod an
 
 ## What it monitors
 
-Backpressure samples local system metrics on Linux, WSL, macOS and Windows. It adds pressure notes to the affected Claude Code session and its subagents. The plugin makes no network requests of its own. Linux stall metrics require readable `/proc/pressure` files. Native Windows sampling requires Windows PowerShell 5.1 (`powershell.exe`). The macOS and Windows samplers have fixture-based tests and still need validation on those systems.
+Backpressure samples local system metrics on Linux, WSL, macOS and Windows. It adds pressure notes to the affected Claude Code session and its subagents. The plugin makes no network requests of its own. Linux stall metrics require readable `/proc/pressure` files. Native Windows sampling requires Windows PowerShell 5.1 (`powershell.exe`). The macOS and Windows samplers have fixture-based tests and have been tested on real macOS and Windows machines.
 
 | Signal | Linux and WSL | macOS | Windows | Default warning / critical |
 | --- | --- | --- | --- | --- |
