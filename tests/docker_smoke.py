@@ -16,9 +16,10 @@ def main():
         project = "bp" + uuid.uuid4().hex
         compose = Path(tmp) / "compose.yaml"
         compose.write_text(json.dumps({"services": {"test": {
-            "image": IMAGE, "cpus": 1, "network_mode": "none", "pull_policy": "never"
+            "image": IMAGE, "cpus": 1, "network_mode": "none", "pull_policy": "never",
+            "environment": {"BP_INTERPOLATED": "${GOMAXPROCS}"}
         }}}))
-        env = dict(os.environ, COMPOSE_FILE=str(compose), COMPOSE_PROJECT_NAME=project)
+        env = dict(os.environ, GOMAXPROCS="8", COMPOSE_FILE=str(compose), COMPOSE_PROJECT_NAME=project)
         check = """
             set -eu
             test "$GOMAXPROCS" -le 2 && test "$GOMAXPROCS" -gt 0 || exit 31
@@ -32,7 +33,10 @@ def main():
             exit 17
         """
         for args in [["docker", IMAGE], ["compose", "test"]]:
-            result = subprocess.run([RUNNER, "--timeout", "20", *args, "sh", "-c", check],
+            script = check
+            if args[0] == "compose":
+                script = 'test "$BP_INTERPOLATED" = 8 || exit 33\n' + check
+            result = subprocess.run([RUNNER, "--timeout", "20", *args, "sh", "-c", script],
                                     env=env, cwd=tmp)
             assert result.returncode == 17, result
         result = subprocess.run([RUNNER, "--timeout", "4", "--grace", "1", "compose", "test",

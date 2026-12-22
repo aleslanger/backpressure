@@ -22,6 +22,14 @@ INTERVAL = 3
 SLOTS = 2
 
 
+def report(message):
+    # A caller may close its logging pipe while the job is still running.
+    try:
+        print(message, file=sys.stderr)
+    except OSError:
+        pass
+
+
 def counters():
     with open("/proc/stat") as stream:
         fields = list(map(int, stream.readline().split()[1:9]))
@@ -81,7 +89,7 @@ def record(row, wait=True, deadline=None):
             history = [r for r in history if 0 <= row["time"] - r["time"] <= 300
                        and (r["busy"] is None or isinstance(r["busy"], (int, float)))]
         except (ValueError, KeyError, TypeError):
-            print("bp-run: unreadable sample history, restarting with a cooldown", file=sys.stderr)
+            report("bp-run: unreadable sample history, restarting with a cooldown")
             history = []
             (ROOT / "cooldown").touch()
         history.append(row)
@@ -116,7 +124,7 @@ def status():
         try:
             print("Latest sample:", json.loads(history.read_text())[-1], flush=True)
         except (ValueError, KeyError, TypeError, IndexError):
-            print("bp-run: latest sample unavailable", file=sys.stderr)
+            report("bp-run: latest sample unavailable")
     ids = docker("ps", "-q").split()
     if not ids:
         return
@@ -154,7 +162,6 @@ def command(args, workers, index, run_id=None):
     env = os.environ.copy()
     limits = dict(GOMAXPROCS=str(workers), CARGO_BUILD_JOBS=str(workers),
                   MAKEFLAGS=f"-j{workers}", OMP_NUM_THREADS=str(workers))
-    env.update(limits)
     if args[0] in ("docker", "compose"):
         if len(args) < 2 or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_./:@-]*", args[1]):
             raise ValueError("use bp-run docker IMAGE [COMMAND ...] or bp-run compose SERVICE [COMMAND ...]")
@@ -166,17 +173,20 @@ def command(args, workers, index, run_id=None):
             if not 0 < float(service.get("cpus", 0)) <= workers:
                 raise ValueError(f"Set cpus in Compose for {args[1]} to at most {workers}")
             workers = min(workers, math.ceil(float(service["cpus"])))
-            env.update({key: str(workers) for key in limits})
-            env["MAKEFLAGS"] = f"-j{workers}"
+            limits.update({key: str(workers) for key in limits})
+            limits["MAKEFLAGS"] = f"-j{workers}"
             prefix = ["docker", "compose", "run", "--no-deps", "-T"]
         else:
             prefix = ["docker", "run", f"--cpus={workers}"]
         prefix += ["--rm", "--label", label, "--label", f"{RUN_LABEL}={run_id or uuid.uuid4().hex}"]
-        for key in limits:
-            prefix += ["-e", f"{key}={env[key]}"]
+        # Keep Compose interpolation identical to the validated config.
+        # Only the container receives the worker limits.
+        for key, value in limits.items():
+            prefix += ["-e", f"{key}={value}"]
         return prefix + args[1:], env
     if args[0] in ("docker-compose", "podman"):
         raise ValueError("use bp-run compose SERVICE or bp-run docker IMAGE")
+    env.update(limits)
     return args, env
 
 
@@ -253,15 +263,15 @@ class Watch:
         data = dict(job=self.run_id, time=time.time(), elapsed=now - self.started,
                     last_progress=self.progress - self.started, cpu_percent=self.cpu,
                     reason=reason, repeats=max(self.repeats))
-        print(f"bp-run: {reason} (job {self.run_id}, {data['elapsed']:.1f}s, "
-              f"CPU {self.cpu if self.cpu is not None else 'unavailable'})", file=sys.stderr)
+        report(f"bp-run: {reason} (job {self.run_id}, {data['elapsed']:.1f}s, "
+               f"CPU {self.cpu if self.cpu is not None else 'unavailable'})")
         path = ROOT / f"diagnostic-{self.index}.json"
         try:
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data))
             tmp.replace(path)
         except OSError as error:
-            print(f"bp-run: cannot save diagnostic: {error}", file=sys.stderr)
+            report(f"bp-run: cannot save diagnostic: {error}")
 
     def observe(self, now, cpu):
         self.cpu = cpu
@@ -340,7 +350,7 @@ def expire(child, watch, container, grace):
         try:
             stop_container(watch.run_id, grace)
         except (OSError, ValueError, subprocess.SubprocessError):
-            print("bp-run: could not confirm Docker stop", file=sys.stderr)
+            report("bp-run: could not confirm Docker stop")
         # Stop the CLI too, including a pull that has not created a container yet.
         signal_group(child.pid, signal.SIGKILL)
     else:
@@ -367,7 +377,7 @@ def expire(child, watch, container, grace):
                 raise ValueError("job still active")
             time.sleep(.05)
     except (OSError, ValueError, subprocess.SubprocessError):
-        print("bp-run: cleanup incomplete or unverified, check bp-run --status", file=sys.stderr)
+        report("bp-run: cleanup incomplete or unverified, check bp-run --status")
         return False
     return True
 
@@ -427,7 +437,7 @@ def run_job(args, cpus, index, slot, previous, timeout=0, grace=5, stall=0, admi
                     previous, row = sample(previous)
                     record(row, wait=False)
                 except (OSError, ValueError) as error:
-                    print(f"bp-run: sample unavailable: {error}", file=sys.stderr)
+                    report(f"bp-run: sample unavailable: {error}")
     except KeyboardInterrupt:
         if (stall or timeout) and child.poll() is None:
             signal_group(child.pid, signal.SIGINT)
@@ -439,9 +449,9 @@ def run_job(args, cpus, index, slot, previous, timeout=0, grace=5, stall=0, admi
     if container:
         try:
             if not slot_available(index, True):
-                print("bp-run: container still running, slot reserved", file=sys.stderr)
+                report("bp-run: container still running, slot reserved")
         except (OSError, subprocess.SubprocessError):
-            print("bp-run: cannot verify container exit, slot reserved", file=sys.stderr)
+            report("bp-run: cannot verify container exit, slot reserved")
     marker.unlink()
     return code if code >= 0 else 128 - code
 
@@ -480,7 +490,7 @@ def run(args):
             record(row, deadline=deadline)
             cooldown = ROOT / "cooldown"
             if cooldown.exists():
-                print("Waiting for CPU recovery", file=sys.stderr)
+                report("Waiting for CPU recovery")
                 time.sleep(INTERVAL)
                 continue
             # Check all abandoned markers before taking even a different free slot.
@@ -488,7 +498,7 @@ def run(args):
                 with lock(f"slot-{i}", False) as slot:
                     marker = ROOT / f"active-{i}"
                     if slot is not None and marker.exists():
-                        print("Interrupted run detected. Check history.json and bp-run --status.", file=sys.stderr)
+                        report("Interrupted run detected. Check history.json and bp-run --status.")
                         cooldown.touch()
                         marker.unlink()
             if cooldown.exists():
@@ -498,7 +508,7 @@ def run(args):
                     if slot is None:
                         continue
                     if not slot_available(i, args[0] in ("docker", "compose")):
-                        print(f"bp-run: slot {i} reserved, check bp-run --status", file=sys.stderr)
+                        report(f"bp-run: slot {i} reserved, check bp-run --status")
                         continue
                     # Docker inspection may have taken seconds. Another active job
                     # can have raised a cooldown while we were waiting for the daemon.
@@ -509,7 +519,7 @@ def run(args):
                     fcntl.flock(gate, fcntl.LOCK_UN)
                     return run_job(args, cpus, i, slot, previous, options.timeout,
                                    options.grace, options.stall_after, deadline)
-            print("Waiting for test capacity", file=sys.stderr)
+            report("Waiting for test capacity")
             time.sleep(max(0, min(INTERVAL, deadline - time.monotonic())))
     raise ValueError("Timed out waiting for capacity")
 

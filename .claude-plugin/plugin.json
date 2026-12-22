@@ -1,7 +1,7 @@
 {
   "name": "backpressure",
-  "version": "0.2.1",
-  "description": "Watches CPU load, memory, I/O pressure and free disk space and tells every agent (main and subagents) when the machine is under pressure.",
+  "version": "0.3.0",
+  "description": "Alerts Claude Code agents to CPU, memory, I/O and disk pressure. Optional Linux and WSL protection queues tests and builds with bp-run.",
   "author": {
     "name": "Ales Langer"
   },

@@ -1,8 +1,8 @@
-# Backpressure: a Claude Code CLI mod
+# Backpressure for Claude Code
 
-**A mod for the Claude Code CLI: resource pressure alerts for its sessions and subagents.**
+Backpressure shows CPU, memory and disk usage in Claude Code. When several agents share a machine, each gets a warning about the resources under pressure and suggestions for reducing demand.
 
-When several agents share a machine, each can start a build, download, or memory-heavy job without knowing how busy the machine already is. Backpressure monitors CPU load, available memory, disk space, and Linux I/O stalls. When a resource comes under pressure, it tells the agents what is constrained and suggests how to reduce demand. Tool calls continue as usual by default. Linux and WSL users can [queue heavy commands](#queue-heavy-commands) across sessions.
+**New in 0.3.0** — Linux and WSL users can [queue tests and builds](#queue-heavy-commands) across sessions, limit Docker CPU usage and set deadlines for stalled jobs. The default installation continues to monitor and warn without blocking commands.
 
 ![Backpressure resource row with coloured CPU, RAM and disk meters](docs/band.png)
 
@@ -16,7 +16,7 @@ A coloured row always shows CPU load, memory in use and each watched disk, each 
 
 ## Quick start
 
-Backpressure requires [Claude Code with mod support](https://code.claude.com/docs/en/plugins/mods/overview) (tested with **2.1.341**). Install from GitHub at user scope.
+Backpressure requires [Claude Code with mod support](https://code.claude.com/docs/en/plugins/mods/overview) (tested with **2.1.341** and **2.1.353**). Install from GitHub at user scope.
 
 ```sh
 claude plugin install backpressure --marketplace aleslanger/backpressure --scope user
@@ -36,18 +36,32 @@ On Windows, run `bash install.sh` from Git Bash. The script validates the mod an
 
 ## Queue heavy commands
 
-On Linux or WSL, install the optional Python 3.9+ runner from this checkout in the same distribution as Claude Code. Make sure `~/.local/bin` is on PATH.
+Install the optional runner separately in the Linux or WSL distribution where Claude Code runs. It requires Python 3.9+ and Make. If you installed the plugin from GitHub, first check out the matching release.
+
+```sh
+git clone --branch v0.3.0 --depth 1 https://github.com/aleslanger/backpressure.git backpressure-0.3.0
+cd backpressure-0.3.0
+```
+
+From that directory or an existing checkout, install the runner and verify that the shell can find it.
 
 ```sh
 make install-runner
+export PATH="$HOME/.local/bin:$PATH"
+bp-run --help
+```
+
+Keep `~/.local/bin` on PATH in the shell that launches Claude Code. Switch to your project directory before running a job.
+
+```sh
 bp-run go test ./...
 bp-run npm test
 bp-run docker my-test-image pytest
 bp-run compose api-tests
-bp-run --status
+bp-run --status  # requires Docker
 ```
 
-To have the plugin redirect agents to the queue, enable `protectionMode` in `/plugin configure backpressure@backpressure` and reload the plugin. The hook refuses common unwrapped Bash test, build and container launches and suggests a queued command. It does not rewrite shell input. Reads, edits and Docker inspection remain available. This is a heuristic for simple commands. Scripts, shell expansion, other tools and direct terminal launches can bypass it. Use the runner explicitly in automation.
+To require the runner for common heavy commands, enable `protectionMode` in `/plugin configure backpressure@backpressure` and reload the plugin. The hook refuses common unwrapped Bash test, build and container launches and suggests a queued command. It does not rewrite shell input. Reads, edits and Docker inspection remain available. This is a heuristic for simple commands. Scripts, shell expansion, other tools and direct terminal launches can bypass it. Use the runner explicitly in automation.
 
 Use one foreground job per invocation. Local jobs inherit CPU affinity and worker settings for Go, Make, Cargo and OpenMP. For other runners, specify workers explicitly, for example `bp-run npx playwright test --workers=1`. The runner shares two slots per Linux home directory, each with up to two logical CPUs. It reduces this budget on small machines and uses one CPU per job when load or activity reaches 70%. Separate WSL distributions, other users and unrelated containers can still use CPU.
 
@@ -63,7 +77,7 @@ services:
     command: pytest
 ```
 
-The runner checks the resolved service limit, refuses missing or excessive limits and uses `run --rm --no-deps`. Start required databases separately with their own limits. Use `COMPOSE_FILE` for custom files. Detached jobs, arbitrary Docker flags and entire Compose stacks are outside this interface. A local wrapper around a script that starts Docker cannot enforce quotas on the daemon.
+The runner checks the resolved service limit and refuses missing or excessive limits. Compose reads the same host variables during validation and launch. Worker limits apply inside the container. The runner uses `run --rm --no-deps`. Start required databases separately with their own limits. Use `COMPOSE_FILE` for custom files. Detached jobs, arbitrary Docker flags and entire Compose stacks are outside this interface. A local wrapper around a script that starts Docker cannot enforce quotas on the daemon.
 
 `bp-run --status` queries Docker for CPU and memory, reports restarting containers or three or more restarts, and flags running containers labelled with an idle slot. It never removes existing containers. If a managed container outlives its client, its slot stays reserved for both local and Docker jobs until Docker confirms it has exited.
 
@@ -137,6 +151,8 @@ At session start, Backpressure logs configuration corrections. It uses defaults 
 
 ## Update or uninstall
 
+The plugin and runner have separate installation paths. After updating your checkout, run `make install-runner` again to refresh the copy in `~/.local/bin`. To remove the runner, disable `protectionMode`, reload the plugin and remove the installed `~/.local/bin/bp-run` file. Local diagnostics stay in `~/.local/state/backpressure/`.
+
 If you installed from GitHub, run `claude plugin update backpressure@backpressure --scope user` to update or `claude plugin uninstall backpressure@backpressure --scope user` to uninstall.
 
 For a local installation, run these commands from the checkout. On Windows, use Git Bash.
@@ -151,7 +167,7 @@ The update fast-forwards the checkout if its branch tracks an upstream, validate
 
 ## Development
 
-See [Contributing](CONTRIBUTING.md) for what to include in a bug report or pull request. See the [changelog](CHANGELOG.md) for version history.
+See [GitHub releases](https://github.com/aleslanger/backpressure/releases) for version history. When [reporting a problem](https://github.com/aleslanger/backpressure/issues), include your platform, Claude Code version and a minimal reproduction. Remove private project details from logs.
 
 ```sh
 make check
@@ -161,6 +177,7 @@ make check
 
 | Code | Responsibility |
 | --- | --- |
+| [Runner](bin/bp-run) and [command guard](hooks/protect.ts) | Queue jobs, apply limits and report stalled tests on Linux and WSL. |
 | [Hook registration](hooks/register.ts) | Starts the sampler, updates the Claude Code UI, and delivers notes. |
 | [Band](hooks/band.tsx) | Draws the coloured row above the status line (terminal) or the prompt (desktop). |
 | [Meter](hooks/meter.ts) | Meters, item widths and wrapping the row into lines. |
