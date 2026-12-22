@@ -293,3 +293,42 @@ time.sleep(10)"""
         self.assertIn("99%", out.getvalue())
         self.assertIn("restarts: 4", out.getvalue())
         self.assertIn("Possible leftover: orphan", out.getvalue())
+
+    def test_preflight_history_lock_respects_queue_deadline(self):
+        with bp.lock("history.lock"):
+            with self.assertRaisesRegex(ValueError, "Timed out in admission queue"):
+                bp.record({}, deadline=bp.time.monotonic())
+
+    def test_corrupt_history_triggers_conservative_recovery(self):
+        path = bp.ROOT / "history.json"
+        path.write_text("[{")
+        row = dict(time=1, load=10, busy=25, temperature=None)
+        bp.record(row)
+        self.assertEqual(json.loads(path.read_text()), [row])
+        self.assertTrue((bp.ROOT / "cooldown").exists())
+
+    def test_pressure_during_daemon_check_prevents_launch(self):
+        row = dict(time=1, load=10, busy=25, temperature=None)
+
+        def reserve(index, needs_docker):
+            (bp.ROOT / "cooldown").touch()
+            return True
+
+        with patch.object(bp, "sample", side_effect=[(None, row), InterruptedError()]), \
+                patch.object(bp, "slot_available", side_effect=reserve), \
+                patch.object(bp.time, "sleep"), patch.object(bp, "run_job") as launch:
+            with self.assertRaises(InterruptedError):
+                bp.run(["docker", "img"])
+            launch.assert_not_called()
+
+    def test_compose_preparation_rechecks_pressure(self):
+        def slow_config(*args):
+            (bp.ROOT / "cooldown").touch()
+            return json.dumps({"services": {"test": {"cpus": 1}}})
+
+        with patch.object(bp, "docker", side_effect=slow_config), patch.object(subprocess, "Popen") as start:
+            with self.assertRaisesRegex(ValueError, "Pressure rose"):
+                bp.run_job(["compose", "test"], [0], 0, None, None,
+                           admission_deadline=bp.time.monotonic() + 10)
+            start.assert_not_called()
+            self.assertFalse((bp.ROOT / "container-0").exists())

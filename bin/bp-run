@@ -71,13 +71,19 @@ def lock(name, wait=True, deadline=None):
         yield stream
 
 
-def record(row, wait=True):
+def record(row, wait=True, deadline=None):
     path = ROOT / "history.json"
-    with lock("history.lock", wait) as history_lock:
+    with lock("history.lock", wait, deadline) as history_lock:
         if history_lock is None:
             return  # Do not let another writer hold up an active job's deadline.
-        history = json.loads(path.read_text()) if path.exists() else []
-        history = [r for r in history if 0 <= row["time"] - r["time"] <= 300]
+        try:
+            history = json.loads(path.read_text()) if path.exists() else []
+            history = [r for r in history if 0 <= row["time"] - r["time"] <= 300
+                       and (r["busy"] is None or isinstance(r["busy"], (int, float)))]
+        except (ValueError, KeyError, TypeError):
+            print("bp-run: unreadable sample history, restarting with a cooldown", file=sys.stderr)
+            history = []
+            (ROOT / "cooldown").touch()
         history.append(row)
         tmp = ROOT / "history.tmp"
         tmp.write_text(json.dumps(history[-500:]))
@@ -107,7 +113,10 @@ def docker(*args, timeout=10):
 def status():
     history = ROOT / "history.json"
     if history.exists():
-        print("Latest sample:", json.loads(history.read_text())[-1], flush=True)
+        try:
+            print("Latest sample:", json.loads(history.read_text())[-1], flush=True)
+        except (ValueError, KeyError, TypeError, IndexError):
+            print("bp-run: latest sample unavailable", file=sys.stderr)
     ids = docker("ps", "-q").split()
     if not ids:
         return
@@ -363,10 +372,16 @@ def expire(child, watch, container, grace):
     return True
 
 
-def run_job(args, cpus, index, slot, previous, timeout=0, grace=5, stall=0):
+def run_job(args, cpus, index, slot, previous, timeout=0, grace=5, stall=0, admission_deadline=None):
     run_id = uuid.uuid4().hex
     container = args[0] in ("docker", "compose")
     argv, env = command(args, len(cpus), index, run_id)
+    # Compose configuration is another potentially slow call after slot selection.
+    if admission_deadline is not None:
+        if time.monotonic() >= admission_deadline:
+            raise ValueError("Timed out waiting for capacity")
+        if (ROOT / "cooldown").exists():
+            raise ValueError("Pressure rose during launch preparation. Retry after cooldown.")
     marker = ROOT / f"active-{index}"
     reservation = ROOT / f"container-{index}"
     if container:
@@ -462,7 +477,7 @@ def run(args):
         time.sleep(0.25)
         while time.monotonic() < deadline:
             previous, row = sample(previous)
-            record(row)
+            record(row, deadline=deadline)
             cooldown = ROOT / "cooldown"
             if cooldown.exists():
                 print("Waiting for CPU recovery", file=sys.stderr)
@@ -485,12 +500,17 @@ def run(args):
                     if not slot_available(i, args[0] in ("docker", "compose")):
                         print(f"bp-run: slot {i} reserved, check bp-run --status", file=sys.stderr)
                         continue
+                    # Docker inspection may have taken seconds. Another active job
+                    # can have raised a cooldown while we were waiting for the daemon.
+                    if cooldown.exists() or time.monotonic() >= deadline:
+                        break
                     workers = 1 if max(row["load"], row["busy"]) >= 70 else width
                     cpus = allowed[i * width:i * width + workers]
                     fcntl.flock(gate, fcntl.LOCK_UN)
-                    return run_job(args, cpus, i, slot, previous, options.timeout, options.grace, options.stall_after)
+                    return run_job(args, cpus, i, slot, previous, options.timeout,
+                                   options.grace, options.stall_after, deadline)
             print("Waiting for test capacity", file=sys.stderr)
-            time.sleep(INTERVAL)
+            time.sleep(max(0, min(INTERVAL, deadline - time.monotonic())))
     raise ValueError("Timed out waiting for capacity")
 
 
