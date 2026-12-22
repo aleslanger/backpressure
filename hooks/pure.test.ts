@@ -1,3 +1,4 @@
+import { guard } from './protect'
 import { describe, expect, test } from 'claude-code/testing'
 
 import { assess, bandItems, modelNote, signature } from './assess'
@@ -541,4 +542,14 @@ describe('rowLines', () => {
     const pressure = { level: 'ok' as const, label: 'RAM pressure', fraction: null, value: 'normal' }
     expect(texts(rowLines([pressure], 200, 1))).toEqual(['RAM pressure normal'])
   })
+})
+
+
+test('protection catches common heavy commands while allowing inspection and queued jobs', () => {
+  for (const cmd of ['cd app && npm test', 'CI=true go test ./...', 'docker compose up -d', 'docker compose -f tests.yml run api', 'docker run img', 'bp-run make && pytest']) {
+    expect(guard(cmd)).toContain('bp-run')
+  }
+  for (const cmd of ['docker stats', 'docker compose logs', 'bp-run compose api', 'bp-run go test ./...', 'git status']) {
+    expect(guard(cmd)).toBe(null)
+  }
 })

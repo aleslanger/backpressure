@@ -2,7 +2,7 @@
 
 **A mod for the Claude Code CLI: resource pressure alerts for its sessions and subagents.**
 
-When several agents share a machine, each can start a build, download, or memory-heavy job without knowing how busy the machine already is. Backpressure monitors CPU load, available memory, disk space, and Linux I/O stalls. When a resource comes under pressure, it tells the agents what is constrained and suggests how to reduce demand. Tool calls continue as usual.
+When several agents share a machine, each can start a build, download, or memory-heavy job without knowing how busy the machine already is. Backpressure monitors CPU load, available memory, disk space, and Linux I/O stalls. When a resource comes under pressure, it tells the agents what is constrained and suggests how to reduce demand. Tool calls continue as usual by default. Linux and WSL users can [queue heavy commands](#queue-heavy-commands) across sessions.
 
 ![Backpressure resource row with coloured CPU, RAM and disk meters](docs/band.png)
 
@@ -33,6 +33,59 @@ cd backpressure
 ```
 
 On Windows, run `bash install.sh` from Git Bash. The script validates the mod and installs `backpressure@backpressure` from the local marketplace at user scope. To try the checkout for one session, run `claude --plugin-dir .` from the repository root.
+
+## Queue heavy commands
+
+On Linux or WSL, install the optional Python 3.9+ runner from this checkout in the same distribution as Claude Code. Make sure `~/.local/bin` is on PATH.
+
+```sh
+make install-runner
+bp-run go test ./...
+bp-run npm test
+bp-run docker my-test-image pytest
+bp-run compose api-tests
+bp-run --status
+```
+
+To have the plugin redirect agents to the queue, enable `protectionMode` in `/plugin configure backpressure@backpressure` and reload the plugin. The hook refuses common unwrapped Bash test, build and container launches and suggests a queued command. It does not rewrite shell input. Reads, edits and Docker inspection remain available. This is a heuristic for simple commands. Scripts, shell expansion, other tools and direct terminal launches can bypass it. Use the runner explicitly in automation.
+
+Use one foreground job per invocation. Local jobs inherit CPU affinity and worker settings for Go, Make, Cargo and OpenMP. For other runners, specify workers explicitly, for example `bp-run npx playwright test --workers=1`. The runner shares two slots per Linux home directory, each with up to two logical CPUs. It reduces this budget on small machines and uses one CPU per job when load or activity reaches 70%. Separate WSL distributions, other users and unrelated containers can still use CPU.
+
+### Docker tests
+
+`bp-run docker IMAGE [COMMAND ...]` starts a disposable container with a CPU quota. For Compose, set a service limit and run `bp-run compose api-tests` from the project directory.
+
+```yaml
+services:
+  api-tests:
+    image: my-test-image
+    cpus: 1.0
+    command: pytest
+```
+
+The runner checks the resolved service limit, refuses missing or excessive limits and uses `run --rm --no-deps`. Start required databases separately with their own limits. Use `COMPOSE_FILE` for custom files. Detached jobs, arbitrary Docker flags and entire Compose stacks are outside this interface. A local wrapper around a script that starts Docker cannot enforce quotas on the daemon.
+
+`bp-run --status` queries Docker for CPU and memory, reports restarting containers or three or more restarts, and flags running containers labelled with an idle slot. It never removes existing containers. If a managed container outlives its client, its slot stays reserved for both local and Docker jobs until Docker confirms it has exited.
+
+### Admission and recovery
+
+Before launch and every three seconds while waiting or running, the runner samples Linux CPU activity, one-minute load per CPU and available CPU temperature sensors. At 85% activity or load, 85 °C, or a rise of 20 percentage points within ten seconds to at least 70% activity, new jobs wait. Recovery requires a 30-second cooldown and readings below 60% and 80 °C. An interrupted job also triggers a cooldown. Admission times out after five minutes. Pressure alone never terminates a running job.
+
+### Watch for stalled tests and limit runtime
+
+Both options are off by default. Put runner options before the command. For example, to warn after 60 seconds without progress and stop a test after 15 minutes, allowing 10 seconds for cleanup, run
+
+```sh
+bp-run --stall-after 60 --timeout 900 --grace 10 compose api-tests
+bp-run --stall-after 60 --timeout 900 --grace 10 go test ./...
+```
+
+- `--stall-after SECONDS` watches for sustained use of at least 80% of one CPU without changing output, or at least four identical consecutive nonempty lines on one stream without subsequent progress. Warnings are spaced by at least 60 seconds or the stall interval, whichever is longer. Missing CPU readings reset the CPU streak. Repeated lines can still trigger a warning.
+- The watcher forwards stdout and stderr separately through pipes. Use it with noninteractive tests. Programs may change buffering or colours. A quiet build can trigger a warning, and changing log timestamps can hide a loop. The watcher cannot prove that a stream reached EOF.
+- `--timeout SECONDS` starts at process launch, excluding queue time. At expiry the runner records a diagnostic and sends SIGTERM to the local process group or the container identified by a unique run label. After `--grace SECONDS` (default 5), it sends SIGKILL to survivors. It checks cleanup and returns 124 on timeout. Ordinary exit codes pass through. A detached process outside the group or an unreachable Docker daemon may require manual cleanup.
+- The latest warning or timeout per slot replaces `~/.local/state/backpressure/diagnostic-0.json` or `diagnostic-1.json`. Compare its Unix timestamp with `history.json`. Elapsed time and last observed progress are seconds since launch. CPU can be unavailable. No raw output, arguments or environment values are saved.
+
+The latest five minutes of samples (up to 500 records) stay in `~/.local/state/backpressure/history.json` until the next run. No command lines are recorded. WSL may expose no temperature sensor. These thresholds are scheduling defaults and cannot guarantee thermal safety. The plugin's display and alert thresholds remain independent.
 
 ## What it monitors
 
@@ -70,6 +123,7 @@ claude plugin install backpressure --marketplace . --scope user --config diskUse
 
 | Option | Default | What it controls |
 | --- | --- | --- |
+| `protectionMode` | `false` | Require the optional runner for common heavy Bash commands on Linux and WSL. |
 | `intervalSeconds` | `15` | Time between samples. Minimum of 2 seconds on Linux, WSL, and macOS, and 30 seconds on Windows. |
 | `remindMinutes` | `10` | Minimum time between reminders for an unchanged critical state. Minimum of 1 minute. |
 | `diskPaths` | Empty | Space-separated absolute paths or, on Windows, drive letters such as `C: D:`. Empty uses `/ /home /tmp` on Linux and WSL, `/System/Volumes/Data` on macOS, and all fixed drives on Windows. |
@@ -103,7 +157,7 @@ See [Contributing](CONTRIBUTING.md) for what to include in a bug report or pull 
 make check
 ```
 
-`make check` runs `claude plugin validate .` and `claude plugin test .`. The suites cover parsing, thresholds, recovery, configuration, and hook behavior. [Unit tests](hooks/pure.test.ts) · [Engine tests](hooks/engine.test.ts)
+`make check` runs `claude plugin validate .` and `claude plugin test .`. On Linux it also runs the Python runner tests with `make test-runner`. For a live integration check with Docker Compose and a locally installed `node:22-alpine` image, run `python3 -B tests/docker_smoke.py`. This starts disposable containers and checks CPU quotas, exit codes and timeout cleanup. The suites cover parsing, thresholds, recovery, configuration, and hook behavior. [Unit tests](hooks/pure.test.ts) · [Engine tests](hooks/engine.test.ts)
 
 | Code | Responsibility |
 | --- | --- |

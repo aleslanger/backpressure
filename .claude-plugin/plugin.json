@@ -83,6 +83,12 @@
       "title": "Disk free GiB: critical",
       "description": "A filesystem already at the warn percentage becomes critical at or below this much free space.",
       "default": 2
+    },
+    "protectionMode": {
+      "type": "boolean",
+      "title": "Queue heavy commands on Linux and WSL",
+      "description": "Require bp-run for common test, build and container commands. Install bin/bp-run on PATH first.",
+      "default": false
     }
   }
 }

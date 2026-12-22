@@ -11,6 +11,7 @@ import { decide } from './notify'
 import type { Told } from './notify'
 import { MIN_INTERVAL_SECONDS, resolveDiskPaths, toPlatform } from './platform'
 import type { Platform } from './platform'
+import { guard } from './protect'
 import { takeSample } from './sample'
 import { smoothLoad } from './smooth'
 import { stabilise } from './stabilise'
@@ -188,6 +189,10 @@ export const register: Register = (on, options) => {
   // A failure here must never change the tool's outcome: .catch replays what next settled.
   // Fires for tool calls in the main loop and in every subagent (e.agentId names the loop).
   on('tool.call', async ($, e, next) => {
+    if (options.protectionMode === true && m.platform === 'linux' && e.tool === 'Bash') {
+      const deny = guard(e.command)
+      if (deny !== null) return { deny }
+    }
     const result = await next(e)
     if (result.deny !== undefined) return result
     const note = await safeNoteFor($, m, e.agentId ?? MAIN_LOOP, 'tool.call')
