@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""Share foreground test capacity between processes in one Linux user account."""
+import argparse
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+
+ROOT = Path.home() / ".local/state/backpressure"
+LABEL = "io.backpressure.slot"
+RUN_LABEL = "io.backpressure.run"
+INTERVAL = 3
+SLOTS = 2
+
+
+def counters():
+    with open("/proc/stat") as stream:
+        fields = list(map(int, stream.readline().split()[1:9]))
+    return sum(fields), sum(fields[3:5])
+
+
+def temperature():
+    values = []
+    for zone in Path("/sys/class/thermal").glob("thermal_zone*"):
+        try:
+            if zone.joinpath("type").read_text().strip() in ("x86_pkg_temp", "cpu-thermal", "cpu_thermal"):
+                values.append(int(zone.joinpath("temp").read_text()) / 1000)
+        except (OSError, ValueError):
+            continue
+    for device in Path("/sys/class/hwmon").glob("hwmon*"):
+        try:
+            if (device / "name").read_text().strip() in ("coretemp", "k10temp", "zenpower"):
+                for sensor in device.glob("temp*_input"):
+                    values.append(int(sensor.read_text()) / 1000)
+        except (OSError, ValueError):
+            continue
+    return max(values, default=None)
+
+
+def sample(previous):
+    now = counters()
+    total = now[0] - previous[0]
+    busy = 100 * (1 - (now[1] - previous[1]) / total) if total > 0 else None
+    load = os.getloadavg()[0] * 100 / (os.cpu_count() or 1)
+    return now, dict(time=time.time(), busy=busy, load=load, temperature=temperature())
+
+
+@contextmanager
+def lock(name, wait=True, deadline=None):
+    with (ROOT / name).open("a+") as stream:
+        while True:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not wait:
+                    yield None
+                    return
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise ValueError("Timed out in admission queue")
+                time.sleep(0.2)
+        yield stream
+
+
+def record(row, wait=True):
+    path = ROOT / "history.json"
+    with lock("history.lock", wait) as history_lock:
+        if history_lock is None:
+            return  # Do not let another writer hold up an active job's deadline.
+        history = json.loads(path.read_text()) if path.exists() else []
+        history = [r for r in history if 0 <= row["time"] - r["time"] <= 300]
+        history.append(row)
+        tmp = ROOT / "history.tmp"
+        tmp.write_text(json.dumps(history[-500:]))
+        tmp.replace(path)
+        cooldown = ROOT / "cooldown"
+        if pressure(history) or (cooldown.exists() and
+                (max(row["load"], row["busy"]) >= 60 or (row["temperature"] or 0) >= 80)):
+            cooldown.touch()
+        elif cooldown.exists() and time.time() - cooldown.stat().st_mtime >= 30:
+            cooldown.unlink()
+        return history
+
+
+def pressure(history):
+    row = history[-1]
+    busy = row["busy"]
+    if busy is None or max(busy, row["load"]) >= 85 or (row["temperature"] or 0) >= 85:
+        return True
+    recent = [r["busy"] for r in history if 1 <= row["time"] - r["time"] <= 10 and r["busy"] is not None]
+    return busy >= 70 and bool(recent) and busy - min(recent) >= 20
+
+
+def docker(*args, timeout=10):
+    return subprocess.check_output(["docker", *args], text=True, timeout=timeout)
+
+
+def status():
+    history = ROOT / "history.json"
+    if history.exists():
+        print("Latest sample:", json.loads(history.read_text())[-1], flush=True)
+    ids = docker("ps", "-q").split()
+    if not ids:
+        return
+    print(docker("stats", "--no-stream", "--format", "table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}", *ids))
+    for line in docker("inspect", "--format", '{{.Name}} {{.RestartCount}} {{.State.Status}}', *ids).splitlines():
+        name, restarts, state = line.split()
+        if int(restarts) >= 3 or state == "restarting":
+            print(name, state, "restarts:", restarts)
+    for i in range(SLOTS):
+        with lock(f"slot-{i}", False) as slot:
+            if slot is not None:
+                names = docker("ps", "--filter", f"label={LABEL}={os.getuid()}-{i}", "--format", "{{.Names}}")
+                if names.strip():
+                    print("Possible leftover:", names.strip())
+
+
+def slot_available(index, needs_docker):
+    # A CLI process can exit before the daemon finishes its work. Keep the
+    # reservation across crashes and across local and container invocations.
+    reservation = ROOT / f"container-{index}"
+    if not reservation.exists() and not needs_docker:
+        return True
+    try:
+        if docker("ps", "-q", "--filter", f"label={LABEL}={os.getuid()}-{index}", timeout=2).strip():
+            return False
+    except (OSError, subprocess.SubprocessError):
+        if needs_docker:
+            raise
+        return False
+    reservation.unlink(missing_ok=True)
+    return True
+
+
+def command(args, workers, index, run_id=None):
+    env = os.environ.copy()
+    limits = dict(GOMAXPROCS=str(workers), CARGO_BUILD_JOBS=str(workers),
+                  MAKEFLAGS=f"-j{workers}", OMP_NUM_THREADS=str(workers))
+    env.update(limits)
+    if args[0] in ("docker", "compose"):
+        if len(args) < 2 or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_./:@-]*", args[1]):
+            raise ValueError("use bp-run docker IMAGE [COMMAND ...] or bp-run compose SERVICE [COMMAND ...]")
+        if args[0] == "docker" and args[1] in ("compose", "run", "exec", "build", "start"):
+            raise ValueError("use bp-run docker IMAGE or bp-run compose SERVICE")
+        label = f"{LABEL}={os.getuid()}-{index}"
+        if args[0] == "compose":
+            service = json.loads(docker("compose", "config", "--format", "json"))["services"].get(args[1], {})
+            if not 0 < float(service.get("cpus", 0)) <= workers:
+                raise ValueError(f"Set cpus in Compose for {args[1]} to at most {workers}")
+            workers = min(workers, math.ceil(float(service["cpus"])))
+            env.update({key: str(workers) for key in limits})
+            env["MAKEFLAGS"] = f"-j{workers}"
+            prefix = ["docker", "compose", "run", "--no-deps", "-T"]
+        else:
+            prefix = ["docker", "run", f"--cpus={workers}"]
+        prefix += ["--rm", "--label", label, "--label", f"{RUN_LABEL}={run_id or uuid.uuid4().hex}"]
+        for key in limits:
+            prefix += ["-e", f"{key}={env[key]}"]
+        return prefix + args[1:], env
+    if args[0] in ("docker-compose", "podman"):
+        raise ValueError("use bp-run compose SERVICE or bp-run docker IMAGE")
+    return args, env
+
+
+def container_id(run_id):
+    # A reusable slot is never an ownership token. Accept exactly one full ID.
+    ids = docker("ps", "--no-trunc", "-q", "--filter", f"label={RUN_LABEL}={run_id}",
+                 timeout=2).split()
+    if not ids:
+        return None
+    if len(ids) != 1 or not re.fullmatch("[0-9a-f]{64}", ids[0]):
+        raise ValueError("ambiguous container ownership")
+    return ids[0]
+
+
+def group_ticks(pgid):
+    """Linux utime and stime of living processes in the job's process group."""
+    total = None
+    for path in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = path.read_bytes().rsplit(b") ", 1)[1].split()
+            if fields[0] != b"Z" and int(fields[2]) == pgid:
+                total = (total or 0) + int(fields[11]) + int(fields[12])
+        except (OSError, IndexError, ValueError):
+            continue  # Exited or inaccessible.
+    return total
+
+
+class Watch:
+    def __init__(self, run_id, index, started, stall):
+        self.run_id = run_id
+        self.index = index
+        self.started = self.progress = started
+        self.stall = stall
+        self.hot = None
+        self.last_warning = float("-inf")
+        self.cpu = None
+        self.repeats = [0, 0]
+        self.done = threading.Event()
+        self.writing = threading.Lock()
+
+    def relay(self, source, fd):
+        # Bound both partial lines and retained comparison data, even for binary output.
+        tail = b""
+        last = None
+        try:
+            while chunk := os.read(source.fileno(), 16384):
+                lines = (tail + chunk).replace(b"\r", b"\n").split(b"\n")
+                tail = lines.pop()
+                if len(tail) > 4096:
+                    lines.append(tail)
+                    tail = b""
+                for line in lines:
+                    if not line:
+                        continue
+                    if line == last:
+                        self.repeats[fd - 1] += 1
+                    else:
+                        self.progress = time.monotonic()
+                        self.repeats[fd - 1] = 0
+                        last = line
+                while chunk:
+                    chunk = chunk[os.write(fd, chunk):]
+        except BrokenPipeError:
+            pass
+        finally:
+            source.close()
+
+    def warn(self, reason, now):
+        with self.writing:
+            if not self.done.is_set() or reason == "runtime deadline exceeded":
+                self.snapshot(reason, now)
+
+    def snapshot(self, reason, now):
+        data = dict(job=self.run_id, time=time.time(), elapsed=now - self.started,
+                    last_progress=self.progress - self.started, cpu_percent=self.cpu,
+                    reason=reason, repeats=max(self.repeats))
+        print(f"bp-run: {reason} (job {self.run_id}, {data['elapsed']:.1f}s, "
+              f"CPU {self.cpu if self.cpu is not None else 'unavailable'})", file=sys.stderr)
+        path = ROOT / f"diagnostic-{self.index}.json"
+        try:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data))
+            tmp.replace(path)
+        except OSError as error:
+            print(f"bp-run: cannot save diagnostic: {error}", file=sys.stderr)
+
+    def observe(self, now, cpu):
+        self.cpu = cpu
+        if cpu is None or cpu < 80:
+            self.hot = None
+        elif self.hot is None:
+            self.hot = now
+        if not self.stall or now - self.last_warning < max(60, self.stall):
+            return
+        if now - self.progress < self.stall:
+            return
+        if max(self.repeats) >= 3:
+            reason = "repeated output without progress"
+        elif self.hot is not None and now - self.hot >= self.stall:
+            reason = "sustained CPU without output progress"
+        else:
+            return
+        self.last_warning = now
+        self.warn(reason, now)
+
+    def monitor(self, pid, container):
+        # Docker stats can block. Keep it off the deadline and output paths.
+        previous = None
+        while not self.done.is_set():
+            cpu = None
+            try:
+                if container:
+                    cid = container_id(self.run_id)
+                    if cid:
+                        value = docker("stats", "--no-stream", "--format", "{{.CPUPerc}}", cid, timeout=5)
+                        cpu = float(value.strip().rstrip("%"))
+                else:
+                    ticks = group_ticks(pid)
+                    now = time.monotonic()
+                    if ticks is not None and previous and ticks >= previous[0]:
+                        cpu = round(100 * (ticks - previous[0]) / os.sysconf("SC_CLK_TCK") /
+                                    (now - previous[1]), 1)
+                    previous = (ticks, now) if ticks is not None else None
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            if self.done.is_set():
+                return
+            self.observe(time.monotonic(), cpu)
+            self.done.wait(max(.05, min(INTERVAL, self.stall / 3)) if self.stall else INTERVAL)
+
+
+def signal_group(pid, sig):
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def stop_container(run_id, grace):
+    cid = container_id(run_id)
+    if not cid:
+        return
+    docker("kill", "--signal=TERM", cid, timeout=2)
+    end = time.monotonic() + grace
+    while True:
+        current = container_id(run_id)
+        if current is None:
+            return
+        if current != cid:
+            raise ValueError("container identity changed")
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            docker("kill", "--signal=KILL", cid, timeout=2)
+            return
+        time.sleep(min(.2, remaining))
+
+
+def expire(child, watch, container, grace):
+    watch.warn("runtime deadline exceeded", time.monotonic())
+    if container:
+        try:
+            stop_container(watch.run_id, grace)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            print("bp-run: could not confirm Docker stop", file=sys.stderr)
+        # Stop the CLI too, including a pull that has not created a container yet.
+        signal_group(child.pid, signal.SIGKILL)
+    else:
+        signal_group(child.pid, signal.SIGTERM)
+        # Leave the leader unreaped to prevent PID reuse while descendants exit.
+        end = time.monotonic() + grace
+        while True:
+            exited = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if exited and group_ticks(child.pid) is None:
+                break
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                signal_group(child.pid, signal.SIGKILL)
+                break
+            time.sleep(min(.05, remaining))
+    try:
+        child.wait(timeout=2)
+        end = time.monotonic() + 2
+        while True:
+            active = container_id(watch.run_id) if container else group_ticks(child.pid)
+            if active is None:
+                break
+            if time.monotonic() >= end:
+                raise ValueError("job still active")
+            time.sleep(.05)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print("bp-run: cleanup incomplete or unverified, check bp-run --status", file=sys.stderr)
+        return False
+    return True
+
+
+def run_job(args, cpus, index, slot, previous, timeout=0, grace=5, stall=0):
+    run_id = uuid.uuid4().hex
+    container = args[0] in ("docker", "compose")
+    argv, env = command(args, len(cpus), index, run_id)
+    marker = ROOT / f"active-{index}"
+    reservation = ROOT / f"container-{index}"
+    if container:
+        reservation.write_text(run_id)
+    marker.touch()
+    pipe = subprocess.PIPE if stall else None
+    try:
+        child = subprocess.Popen(argv, env=env, pass_fds=(slot.fileno(),), stdout=pipe, stderr=pipe,
+                                 start_new_session=bool(timeout or stall),
+                                 preexec_fn=lambda: os.sched_setaffinity(0, cpus))
+    except (OSError, subprocess.SubprocessError):
+        marker.unlink()
+        if container:
+            reservation.unlink(missing_ok=True)
+        raise
+    watch = Watch(run_id, index, time.monotonic(), stall)
+    relays = []
+    if stall:
+        for fd, stream in enumerate((child.stdout, child.stderr), 1):
+            thread = threading.Thread(target=watch.relay, args=(stream, fd), daemon=True)
+            thread.start()
+            relays.append(thread)
+    if stall or timeout:
+        threading.Thread(target=watch.monitor, args=(child.pid, container), daemon=True).start()
+    try:
+        while True:
+            remaining = watch.started + timeout - time.monotonic() if timeout else INTERVAL
+            try:
+                code = child.wait(timeout=max(0, min(INTERVAL, remaining)))
+                break
+            except subprocess.TimeoutExpired:
+                if timeout and time.monotonic() >= watch.started + timeout:
+                    if child.poll() is not None:
+                        code = child.returncode
+                        break
+                    watch.done.set()
+                    if expire(child, watch, container, grace):
+                        marker.unlink()
+                        if container:
+                            reservation.unlink(missing_ok=True)
+                    return 124
+                try:
+                    previous, row = sample(previous)
+                    record(row, wait=False)
+                except (OSError, ValueError) as error:
+                    print(f"bp-run: sample unavailable: {error}", file=sys.stderr)
+    except KeyboardInterrupt:
+        if (stall or timeout) and child.poll() is None:
+            signal_group(child.pid, signal.SIGINT)
+        raise
+    finally:
+        watch.done.set()
+        for thread in relays:
+            thread.join(timeout=1)
+    if container:
+        try:
+            if not slot_available(index, True):
+                print("bp-run: container still running, slot reserved", file=sys.stderr)
+        except (OSError, subprocess.SubprocessError):
+            print("bp-run: cannot verify container exit, slot reserved", file=sys.stderr)
+    marker.unlink()
+    return code if code >= 0 else 128 - code
+
+
+def seconds(value):
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("expected finite nonnegative seconds")
+    return number
+
+
+def run(args):
+    if args == ["--status"]:
+        ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return status()
+    parser = argparse.ArgumentParser(prog="bp-run", allow_abbrev=False)
+    parser.add_argument("--timeout", type=seconds, default=0, help="runtime limit in seconds (0 disables)")
+    parser.add_argument("--grace", type=seconds, default=5, help="seconds before forced stop")
+    parser.add_argument("--stall-after", type=seconds, default=0, help="warn after this many seconds without progress")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    options = parser.parse_args(args)
+    args = options.command
+    if not args or args[0].startswith("-"):
+        raise ValueError("usage: bp-run COMMAND [ARGS...] | docker IMAGE ... | compose SERVICE ... | --status")
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    allowed = sorted(os.sched_getaffinity(0))
+    width = min(2, max(1, len(allowed) // 4))
+    count = min(SLOTS, max(1, len(allowed) // (2 * width)))
+    deadline = time.monotonic() + 300
+    # Serialize admission only. Holding the slot across exec also covers a killed parent.
+    with lock("admission", deadline=deadline) as gate:
+        previous = counters()
+        time.sleep(0.25)
+        while time.monotonic() < deadline:
+            previous, row = sample(previous)
+            record(row)
+            cooldown = ROOT / "cooldown"
+            if cooldown.exists():
+                print("Waiting for CPU recovery", file=sys.stderr)
+                time.sleep(INTERVAL)
+                continue
+            # Check all abandoned markers before taking even a different free slot.
+            for i in range(SLOTS):
+                with lock(f"slot-{i}", False) as slot:
+                    marker = ROOT / f"active-{i}"
+                    if slot is not None and marker.exists():
+                        print("Interrupted run detected. Check history.json and bp-run --status.", file=sys.stderr)
+                        cooldown.touch()
+                        marker.unlink()
+            if cooldown.exists():
+                continue
+            for i in range(count):
+                with lock(f"slot-{i}", False) as slot:
+                    if slot is None:
+                        continue
+                    if not slot_available(i, args[0] in ("docker", "compose")):
+                        print(f"bp-run: slot {i} reserved, check bp-run --status", file=sys.stderr)
+                        continue
+                    workers = 1 if max(row["load"], row["busy"]) >= 70 else width
+                    cpus = allowed[i * width:i * width + workers]
+                    fcntl.flock(gate, fcntl.LOCK_UN)
+                    return run_job(args, cpus, i, slot, previous, options.timeout, options.grace, options.stall_after)
+            print("Waiting for test capacity", file=sys.stderr)
+            time.sleep(INTERVAL)
+    raise ValueError("Timed out waiting for capacity")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(run(sys.argv[1:]))
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(f"bp-run: {error}")
