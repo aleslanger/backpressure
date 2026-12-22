@@ -173,6 +173,8 @@ See [GitHub releases](https://github.com/aleslanger/backpressure/releases) for v
 make check
 ```
 
+[GitHub Actions](.github/workflows/ci.yml) runs `make check` and the Docker Compose integration test on Ubuntu for every pull request and push to `master`.
+
 `make check` runs `claude plugin validate .` and `claude plugin test .`. On Linux it also runs the Python runner tests with `make test-runner`. For a live integration check with Docker Compose and a locally installed `node:22-alpine` image, run `python3 -B tests/docker_smoke.py`. This starts disposable containers and checks CPU quotas, exit codes and timeout cleanup. The suites cover parsing, thresholds, recovery, configuration, and hook behavior. [Unit tests](hooks/pure.test.ts) · [Engine tests](hooks/engine.test.ts)
 
 | Code | Responsibility |

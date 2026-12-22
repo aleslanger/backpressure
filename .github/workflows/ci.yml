@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Validate plugin and test hooks and runner
+        run: npm exec --yes --package=@anthropic-ai/claude-code@2.1.353 -- make check
+      - name: Test Docker and Compose integration
+        run: |
+          docker pull node:22-alpine
+          python3 -B tests/docker_smoke.py
