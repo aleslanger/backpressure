@@ -332,3 +332,23 @@ time.sleep(10)"""
                            admission_deadline=bp.time.monotonic() + 10)
             start.assert_not_called()
             self.assertFalse((bp.ROOT / "container-0").exists())
+
+    @patch.object(bp, "docker")
+    def test_compose_uses_same_interpolation_environment_at_launch(self, docker):
+        docker.return_value = json.dumps({"services": {"test": {"cpus": 1}}})
+        with patch.dict(os.environ, GOMAXPROCS="8", MAKEFLAGS="-s"):
+            argv, env = bp.command(["compose", "test"], 2, 0)
+            self.assertEqual(env["GOMAXPROCS"], "8")
+            self.assertEqual(env["MAKEFLAGS"], "-s")
+            self.assertIn("GOMAXPROCS=1", argv)
+            self.assertIn("MAKEFLAGS=-j1", argv)
+
+    def test_closed_warning_stream_cannot_cancel_deadline(self):
+        from unittest.mock import Mock
+        child = Mock(pid=9999)
+        watch = bp.Watch("test", 0, bp.time.monotonic(), 0)
+        with patch.object(bp, "signal_group") as send, patch.object(bp, "container_id", return_value=None), \
+                patch("builtins.print", side_effect=BrokenPipeError):
+            self.assertTrue(bp.expire(child, watch, True, 0))
+            send.assert_called_once_with(child.pid, bp.signal.SIGKILL)
+        self.assertTrue((bp.ROOT / "diagnostic-0.json").exists())
