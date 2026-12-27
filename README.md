@@ -2,7 +2,7 @@
 
 Backpressure shows CPU, memory and disk usage in Claude Code. When several agents share a machine, each gets a warning about the resources under pressure and suggestions for reducing demand.
 
-**New in 0.3.0** — Linux and WSL users can [queue tests and builds](#queue-heavy-commands) across sessions, limit Docker CPU usage and set deadlines for stalled jobs. The default installation continues to monitor and warn without blocking commands.
+**New in 0.4.0** — Alerts arrive sooner. On Linux and WSL a CPU overload shows within about 10 to 20 seconds instead of about a minute, and every resource is sampled every 5 seconds instead of 15. See [When alerts arrive](#when-alerts-arrive). Since 0.3.0, Linux and WSL users can also [queue tests and builds](#queue-heavy-commands) across sessions; the default installation continues to monitor and warn without blocking commands.
 
 ![Backpressure resource row with coloured CPU, RAM and disk meters](docs/band.png)
 
@@ -39,8 +39,8 @@ On Windows, run `bash install.sh` from Git Bash. The script validates the mod an
 Install the optional runner separately in the Linux or WSL distribution where Claude Code runs. It requires Python 3.9+ and Make. If you installed the plugin from GitHub, first check out the matching release.
 
 ```sh
-git clone --branch v0.3.0 --depth 1 https://github.com/aleslanger/backpressure.git backpressure-0.3.0
-cd backpressure-0.3.0
+git clone --branch v0.4.0 --depth 1 https://github.com/aleslanger/backpressure.git backpressure-0.4.0
+cd backpressure-0.4.0
 ```
 
 From that directory or an existing checkout, install the runner and verify that the shell can find it.
