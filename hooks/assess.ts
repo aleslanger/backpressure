@@ -10,7 +10,10 @@ export type Disk = { mount: string; device: string; usedPercent: number; freeByt
 
 export type Sample = {
   cpus: number | null
+  /** The kernel's 1-minute load average, where there is one. */
   load1: number | null
+  /** Load right now (run queue, or Windows' estimate); averaged over the platform's window before it is judged. */
+  instantLoad: number | null
   /** True where load1 is derived from CPU busy % and the run queue (Windows), not a kernel average. */
   isLoadEstimate: boolean
   /** CPU busy % measured over the last second where load is a poor stand-in for it (macOS); null elsewhere. */

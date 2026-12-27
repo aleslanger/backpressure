@@ -9,12 +9,12 @@ import { readConfig } from './config'
 import type { Config } from './config'
 import { decide } from './notify'
 import type { Told } from './notify'
-import { MIN_INTERVAL_SECONDS, resolveDiskPaths, toPlatform } from './platform'
+import { LOAD_WINDOW_MS, MIN_INTERVAL_SECONDS, resolveDiskPaths, toPlatform } from './platform'
 import type { Platform } from './platform'
 import { guard } from './protect'
 import { takeSample } from './sample'
 import { smoothLoad } from './smooth'
-import { stabilise } from './stabilise'
+import { recoverySamples, stabilise } from './stabilise'
 import type { Stable } from './stabilise'
 
 const MAIN_LOOP = 'main'
@@ -30,7 +30,7 @@ type Monitor = {
   platform: Platform
   diskPaths: readonly string[]
   intervalMs: number
-  /** The smoothed load where the platform gives only an instantaneous reading. */
+  /** The averaged load where the platform gives an instantaneous reading. */
   smoothedLoad: number | null
   stable: Stable | null
   lastErrors: string
@@ -45,14 +45,18 @@ const latest = (m: Monitor): Assessment | null => m.stable?.assessment ?? null
 
 async function refresh($: EngineInterface, m: Monitor): Promise<void> {
   const raw = await takeSample($, m.platform, m.diskPaths)
-  m.smoothedLoad = raw.isLoadEstimate && raw.load1 !== null ? smoothLoad(m.smoothedLoad, raw.load1, m.intervalMs) : null
-  const sample = m.smoothedLoad === null ? raw : { ...raw, load1: m.smoothedLoad }
+  // The kernel's 1-minute average, where there is one, seeds the average, so a session does not start on one noisy reading.
+  // A sample without an instantaneous reading falls back to that average but keeps the running one for the next.
+  if (raw.instantLoad !== null) {
+    m.smoothedLoad = smoothLoad(m.smoothedLoad ?? raw.load1, raw.instantLoad, m.intervalMs, LOAD_WINDOW_MS[m.platform])
+  }
+  const sample = raw.instantLoad === null || m.smoothedLoad === null ? raw : { ...raw, load1: m.smoothedLoad }
   const errors = sample.errors.join('; ')
   if (errors !== m.lastErrors && errors !== '') $.ui.log(`backpressure: some sensors unavailable: ${errors}`)
   m.lastErrors = errors
 
   const previous = latest(m)
-  m.stable = stabilise(m.stable, assess(sample, m.config.thresholds))
+  m.stable = stabilise(m.stable, assess(sample, m.config.thresholds), recoverySamples(m.intervalMs))
   const current = m.stable.assessment
   const items = bandItems(current)
   const key = JSON.stringify(items)

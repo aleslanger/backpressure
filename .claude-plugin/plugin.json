@@ -14,7 +14,7 @@
       "type": "number",
       "title": "Sampling interval (s)",
       "description": "How often to sample the machine.",
-      "default": 15,
+      "default": 5,
       "min": 2
     },
     "remindMinutes": {
@@ -33,13 +33,13 @@
     "loadPerCpuWarn": {
       "type": "number",
       "title": "Load per CPU: warn",
-      "description": "1-minute load average divided by CPU count.",
+      "description": "Load divided by CPU count. Linux: run queue averaged over ~15 s rising, 1 min falling; macOS: 1-minute load average.",
       "default": 1.0
     },
     "loadPerCpuCrit": {
       "type": "number",
       "title": "Load per CPU: critical",
-      "description": "1-minute load average divided by CPU count.",
+      "description": "Load divided by CPU count. Linux: run queue averaged over ~15 s rising, 1 min falling; macOS: 1-minute load average.",
       "default": 2.0
     },
     "memAvailablePercentWarn": {

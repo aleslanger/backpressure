@@ -1,5 +1,7 @@
 // Which sampler runs, and which disks it watches when the user names none. Pure.
 
+import type { LoadWindow } from './smooth'
+
 export type Platform = 'linux' | 'macos' | 'windows'
 
 /** What `$.session.info()` reports; WSL is Linux, and an unknown system tries Linux's sensors. */
@@ -19,6 +21,18 @@ const DEFAULT_DISK_PATHS: Readonly<Record<Platform, readonly string[]>> = {
 
 /** Windows needs a PowerShell start per sample, which costs real CPU; sample it less often. */
 export const MIN_INTERVAL_SECONDS: Readonly<Record<Platform, number>> = { linux: 2, macos: 2, windows: 30 }
+
+/**
+ * How long an instantaneous load reading is averaged over, rising and falling. Linux reads
+ * the true run queue, so a short rise shows an overload within seconds and a 1-minute fall
+ * rides out bursts. Windows' reading is a rougher estimate and keeps 1 minute both ways.
+ * macOS has no instantaneous reading and judges the kernel's own average; its entry is unused.
+ */
+export const LOAD_WINDOW_MS: Readonly<Record<Platform, LoadWindow>> = {
+  linux: { riseMs: 15_000, fallMs: 60_000 },
+  macos: { riseMs: 60_000, fallMs: 60_000 },
+  windows: { riseMs: 60_000, fallMs: 60_000 },
+}
 
 const isPathFor = (platform: Platform, p: string): boolean =>
   platform === 'windows' ? /^[A-Za-z]:\\?$/.test(p) : p.startsWith('/')

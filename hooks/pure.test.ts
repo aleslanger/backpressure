@@ -5,13 +5,13 @@ import { assess, bandItems, modelNote, signature } from './assess'
 import type { Sample } from './assess'
 import { DEFAULTS, readConfig } from './config'
 import { decide } from './notify'
-import { parseCpuList, parseDf, parseLoadavg, parseMeminfo, parsePsi } from './parse'
+import { parseCpuList, parseDf, parseLoadavg, parseMeminfo, parsePsi, parseRunQueue } from './parse'
 import { parseSysctl, parseTopCpuBusyPercent, parseVmStatAvailableKiB } from './parse-macos'
 import { parseWindows } from './parse-windows'
-import { MIN_INTERVAL_SECONDS, resolveDiskPaths, toPlatform } from './platform'
+import { LOAD_WINDOW_MS, MIN_INTERVAL_SECONDS, resolveDiskPaths, toPlatform } from './platform'
 import { METER_CELLS, meter, rowLines, rowWidth } from './meter'
 import { smoothLoad } from './smooth'
-import { RECOVERY_SAMPLES, stabilise } from './stabilise'
+import { RECOVERY_MS, RECOVERY_SAMPLES, recoverySamples, stabilise } from './stabilise'
 import type { Stable } from './stabilise'
 
 const GIB_KIB = 1024 * 1024
@@ -20,6 +20,7 @@ const THRESHOLDS = readConfig({}).thresholds
 const calmSample = (over: Partial<Sample> = {}): Sample => ({
   cpus: 16,
   load1: 2,
+  instantLoad: null,
   isLoadEstimate: false,
   cpuBusyPercent: null,
   memTotalKiB: 32 * GIB_KIB,
@@ -49,6 +50,19 @@ describe('parse', () => {
     expect(parseCpuList('0-x')).toBe(null)
     expect(parseCpuList('1.5')).toBe(null)
     expect(parseCpuList('0-1-2')).toBe(null)
+  })
+
+  test('reads the run queue from /proc/stat, without the reader itself', () => {
+    const stat = 'cpu  1 2 3 4\nctxt 99\nprocs_running 9\nprocs_blocked 2\n'
+    expect(parseRunQueue(stat)).toBe(10)
+  })
+
+  test('an idle run queue holding only the reader is zero', () => {
+    expect(parseRunQueue('procs_running 1\nprocs_blocked 0\n')).toBe(0)
+  })
+
+  test('a /proc/stat without procs_running is unreadable', () => {
+    expect(parseRunQueue('cpu  1 2 3 4\n')).toBe(null)
   })
 
   test('reads MemTotal and MemAvailable', () => {
@@ -242,6 +256,21 @@ describe('stabilise', () => {
     expect(stable.assessment.level).toBe('crit')
   })
 
+  test('the recovery hold spans the same time at any interval, never under the floor', () => {
+    expect(recoverySamples(5_000) * 5_000).toBeGreaterThanOrEqual(RECOVERY_MS)
+    expect(recoverySamples(15_000)).toBe(RECOVERY_SAMPLES)
+    expect(recoverySamples(30_000)).toBe(RECOVERY_SAMPLES)
+  })
+
+  test('a longer hold keeps the alert through more lower samples', () => {
+    const samples = RECOVERY_SAMPLES + 2
+    const step = (prev: Stable | null, load1: number): Stable => stabilise(prev, assess(calmSample({ load1 }), THRESHOLDS), samples)
+    const calm = Array.from({ length: samples - 1 }, () => CALM_LOAD)
+    const held = calm.reduce<Stable>(step, step(null, WARN_LOAD))
+    expect(held.assessment.level).toBe('warn')
+    expect(step(held, CALM_LOAD).assessment.level).toBe('ok')
+  })
+
   test('a value flapping around the threshold keeps one signature', () => {
     const flaps = [WARN_LOAD, CALM_LOAD, WARN_LOAD, CALM_LOAD, WARN_LOAD, CALM_LOAD]
     const signatures = flaps.map((_, i) => signature(run(flaps.slice(0, i + 1))?.assessment ?? assess(calmSample(), THRESHOLDS)))
@@ -289,6 +318,10 @@ describe('decide', () => {
 })
 
 describe('config', () => {
+  test('the machine is sampled every 5 s by default', () => {
+    expect(readConfig({}).intervalMs).toBe(5_000)
+  })
+
   test('defaults apply and interval has a floor, with a warning', () => {
     const c = readConfig({ intervalSeconds: 0 })
     expect(c.intervalMs).toBe(2000)
@@ -467,14 +500,33 @@ describe('Windows parser', () => {
 })
 
 describe('smoothLoad', () => {
+  const WINDOWS_WINDOW_MS = LOAD_WINDOW_MS.windows
+
   test('the first reading is taken as is', () => {
-    expect(smoothLoad(null, 12, 30_000)).toBe(12)
+    expect(smoothLoad(null, 12, 30_000, WINDOWS_WINDOW_MS)).toBe(12)
   })
 
   test('a single spike moves the average only part of the way', () => {
-    const after = smoothLoad(2, 40, 30_000)
+    const after = smoothLoad(2, 40, 30_000, WINDOWS_WINDOW_MS)
     expect(after).toBeGreaterThan(2)
     expect(after).toBeLessThan(20)
+  })
+
+  test('Linux follows a rise sooner than Windows', () => {
+    expect(smoothLoad(2, 40, 5_000, LOAD_WINDOW_MS.linux)).toBeGreaterThan(smoothLoad(2, 40, 5_000, WINDOWS_WINDOW_MS))
+  })
+
+  test('Linux lets a fall through more slowly than a rise', () => {
+    const rise = smoothLoad(2, 40, 5_000, LOAD_WINDOW_MS.linux) - 2
+    const fall = 40 - smoothLoad(40, 2, 5_000, LOAD_WINDOW_MS.linux)
+    expect(fall).toBeLessThan(rise)
+  })
+
+  test('from idle, a sustained jump to twice the cores crosses the warning within three default samples on Linux', () => {
+    const cpus = 16
+    const intervalMs = DEFAULTS.intervalSeconds * 1000
+    const step = (prev: number): number => smoothLoad(prev, 2 * cpus, intervalMs, LOAD_WINDOW_MS.linux)
+    expect(step(step(step(0))) / cpus).toBeGreaterThanOrEqual(THRESHOLDS.loadPerCpuWarn)
   })
 })
 

@@ -10,7 +10,7 @@ const MIN_INTERVAL_SECONDS = 2
 const MIN_REMIND_MINUTES = 1
 
 export const DEFAULTS = {
-  intervalSeconds: 15,
+  intervalSeconds: 5,
   remindMinutes: 10,
   /** Empty: the platform's default disks (see platform.ts). */
   diskPaths: '',

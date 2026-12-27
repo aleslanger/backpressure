@@ -24,7 +24,7 @@ export async function takeWindowsSample($: EngineInterface, drives: readonly str
     return {
       ...emptySample(),
       cpus: parsed.cpus,
-      load1: parsed.loadEstimate,
+      instantLoad: parsed.loadEstimate,
       isLoadEstimate: true,
       memTotalKiB: parsed.memTotalKiB,
       memAvailableKiB: parsed.memAvailableKiB,

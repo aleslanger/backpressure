@@ -15,6 +15,7 @@ export const describe = (e: unknown): string => (e instanceof Error ? e.message 
 export const emptySample = (): Sample => ({
   cpus: null,
   load1: null,
+  instantLoad: null,
   isLoadEstimate: false,
   cpuBusyPercent: null,
   memTotalKiB: null,

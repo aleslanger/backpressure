@@ -7,6 +7,19 @@ export const parseLoadavg = (text: string): number | null => {
   return Number.isFinite(load1) ? load1 : null
 }
 
+/**
+ * `/proc/stat`: tasks running or waiting on I/O right now, the quantity the load average
+ * averages. The process reading the file is itself running, so it is not counted.
+ */
+export const parseRunQueue = (text: string): number | null => {
+  const field = (name: string): number | null => {
+    const m = new RegExp(`^${name}\\s+(\\d+)$`, 'm').exec(text)
+    return m?.[1] === undefined ? null : Number(m[1])
+  }
+  const running = field('procs_running')
+  return running === null ? null : Math.max(0, running - 1 + (field('procs_blocked') ?? 0))
+}
+
 /** `/sys/devices/system/cpu/online`, e.g. "0-15" or "0,2-3". */
 export const parseCpuList = (text: string): number | null => {
   const ranges = text.trim().split(',').filter(r => r !== '')

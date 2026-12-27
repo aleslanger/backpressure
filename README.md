@@ -107,7 +107,7 @@ Backpressure samples local system metrics on Linux, WSL, macOS and Windows. It a
 
 | Signal | Linux and WSL | macOS | Windows | Default warning / critical |
 | --- | --- | --- | --- | --- |
-| CPU load per logical CPU | 1-minute load average | 1-minute load average | Estimate based on busy CPUs and the processor queue, smoothed over time | ≥ 1.0 / ≥ 2.0 |
+| CPU load per logical CPU | Tasks running or waiting on I/O (`/proc/stat`), averaged over about 15 seconds as load rises and a minute as it falls; the 1-minute load average if `/proc/stat` is unreadable | 1-minute load average | Estimate based on busy CPUs and the processor queue, smoothed over time | ≥ 1.0 / ≥ 2.0 |
 | Available memory | `MemAvailable` as a share of RAM | Available RAM estimated from `vm_stat` | Free physical memory as a share of RAM | ≤ 15% / ≤ 7% |
 | Kernel memory pressure | — | Kernel-reported pressure level | — | Kernel warning / critical |
 | Memory and I/O stalls | Pressure Stall Information (PSI), 10-second averages | — | — | `some` ≥ 20% / `full` ≥ 20% |
@@ -119,9 +119,10 @@ In a container with a CPU quota, load is divided by the host's CPU count rather 
 
 ## When alerts arrive
 
-- **Sampling** runs once at session start and then every 15 seconds by default. Windows runs PowerShell for each sample, so its minimum interval is 30 seconds. Each Claude Code session runs its own sampler and shares those readings with its subagents.
+- **Sampling** runs once at session start and then every 5 seconds by default. Windows runs PowerShell for each sample, so its minimum interval is 30 seconds. Each Claude Code session runs its own sampler and shares those readings with its subagents.
 - **Agent notes** use the latest sample. The main agent can receive a note with your next prompt, and the main agent and subagents can receive one with a tool result. Each receives a note when it first encounters pressure, when a monitored resource changes severity, and when resources return to normal. While the overall state remains critical, reminders are eligible every 10 minutes and arrive on the next prompt or tool result for that agent.
-- **Recovery** is tracked per resource. Escalations take effect on the first sample. Leaving critical requires three consecutive readings below critical, and clearing an alert requires three consecutive normal readings. At the default 15-second interval, three readings span about 30 seconds from the first to the third.
+- **Recovery** is tracked per resource. Escalations take effect on the first sample. Leaving critical requires consecutive readings below critical, and clearing an alert requires consecutive normal readings, enough of them to reach about 30 seconds after the last high reading and never fewer than three. At the default 5-second interval that is six readings.
+- **CPU on Linux and WSL** follows the run queue rather than the 1-minute load average, so a sudden overload shows within about 10 to 15 seconds at twice the CPU count, or about 15 to 20 seconds at one and a half times, instead of about a minute. Load is averaged over about 15 seconds as it rises and a minute as it falls, so bursty work, such as tests run every few seconds, keeps one alert instead of announcing each burst. Recovery after an overload still takes about a minute and a half, a little sooner than before.
 - **Missing readings** are logged when detected. If a sensor already had an active alert, the row keeps its last reading and marks it `(stale)`. Recovery requires fresh readings.
 - **Compaction** can summarize earlier notes away. After `/compact` or an automatic compaction, the compacted agent, main or subagent, receives the current state again with its next prompt or tool result.
 
@@ -138,7 +139,7 @@ claude plugin install backpressure --marketplace . --scope user --config diskUse
 | Option | Default | What it controls |
 | --- | --- | --- |
 | `protectionMode` | `false` | Require the optional runner for common heavy Bash commands on Linux and WSL. |
-| `intervalSeconds` | `15` | Time between samples. Minimum of 2 seconds on Linux, WSL, and macOS, and 30 seconds on Windows. |
+| `intervalSeconds` | `5` | Time between samples. Minimum of 2 seconds on Linux, WSL, and macOS, and 30 seconds on Windows. |
 | `remindMinutes` | `10` | Minimum time between reminders for an unchanged critical state. Minimum of 1 minute. |
 | `diskPaths` | Empty | Space-separated absolute paths or, on Windows, drive letters such as `C: D:`. Empty uses `/ /home /tmp` on Linux and WSL, `/System/Volumes/Data` on macOS, and all fixed drives on Windows. |
 | `loadPerCpuWarn`, `loadPerCpuCrit` | `1.0`, `2.0` | CPU load per logical CPU at or above the threshold. |
