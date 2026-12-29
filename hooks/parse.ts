@@ -20,6 +20,12 @@ export const parseRunQueue = (text: string): number | null => {
   return running === null ? null : Math.max(0, running - 1 + (field('procs_blocked') ?? 0))
 }
 
+/** `/proc/vmstat`: processes the kernel has killed for lack of memory since boot. Kernels before 4.13 have no such line. */
+export const parseOomKills = (text: string): number | null => {
+  const m = /^oom_kill\s+(\d+)$/m.exec(text)
+  return m?.[1] === undefined ? null : Number(m[1])
+}
+
 /** `/sys/devices/system/cpu/online`, e.g. "0-15" or "0,2-3". */
 export const parseCpuList = (text: string): number | null => {
   const ranges = text.trim().split(',').filter(r => r !== '')

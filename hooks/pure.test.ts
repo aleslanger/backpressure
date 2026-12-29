@@ -1,11 +1,17 @@
 import { guard } from './protect'
 import { describe, expect, test } from 'claude-code/testing'
 
-import { assess, bandItems, modelNote, signature } from './assess'
+import { assess, bandItems, fromFindings, modelNote, pressureLevels, signature } from './assess'
 import type { Sample } from './assess'
 import { DEFAULTS, readConfig } from './config'
-import { decide } from './notify'
-import { parseCpuList, parseDf, parseLoadavg, parseMeminfo, parsePsi, parseRunQueue } from './parse'
+import type { EngineInterface } from 'claude-code'
+
+import { MAX_LOOPS, UNHEARD, fromRecord, remember, toRecord } from './heard'
+import type { Heard } from './heard'
+import { emptyKept, hear, keep } from './kept'
+import { decide, reachesModel } from './notify'
+import { NO_OOM, OOM_HOLD_MS, observeOom, oomFinding, oomNews } from './oom'
+import { parseCpuList, parseDf, parseLoadavg, parseMeminfo, parseOomKills, parsePsi, parseRunQueue } from './parse'
 import { parseSysctl, parseTopCpuBusyPercent, parseVmStatAvailableKiB } from './parse-macos'
 import { parseWindows } from './parse-windows'
 import { LOAD_WINDOW_MS, MIN_INTERVAL_SECONDS, resolveDiskPaths, toPlatform } from './platform'
@@ -23,6 +29,7 @@ const calmSample = (over: Partial<Sample> = {}): Sample => ({
   instantLoad: null,
   isLoadEstimate: false,
   cpuBusyPercent: null,
+  oomKills: null,
   memTotalKiB: 32 * GIB_KIB,
   memAvailableKiB: 16 * GIB_KIB,
   psiMemory: { someAvg10: 0, fullAvg10: 0 },
@@ -34,6 +41,11 @@ const calmSample = (over: Partial<Sample> = {}): Sample => ({
 })
 
 describe('parse', () => {
+  test('parseOomKills reads the count of out-of-memory kills; a kernel without one gives null', () => {
+    expect(parseOomKills('nr_free_pages 12\noom_kill 3\npgfault 9\n')).toBe(3)
+    expect(parseOomKills('nr_free_pages 12\npgfault 9\n')).toBe(null)
+  })
+
   test('reads 1-minute load', () => {
     expect(parseLoadavg('3.52 2.10 1.00 2/900 1234\n')).toBe(3.52)
   })
@@ -209,6 +221,69 @@ describe('assess', () => {
     expect(note).toContain('parallel builds')
     expect(modelNote(assess(calmSample(), THRESHOLDS))).toContain('back to normal')
   })
+
+  test('pressureLevels lists only resources under pressure', () => {
+    expect([...pressureLevels(assess(calmSample({ load1: 20 }), THRESHOLDS))]).toEqual([['cpu', 'warn']])
+  })
+
+  test('a note that restates the state after a compaction says its list is complete', () => {
+    const a = assess(calmSample({ load1: 40 }), THRESHOLDS)
+    const complete = 'This list is complete: constraints from earlier notes about any other resource no longer apply.'
+
+    expect(modelNote(a, undefined, true)).toContain(`- cpu load 40.0/16 cores [crit]\n${complete}\nPlease: `)
+    expect(modelNote(a)).not.toContain('This list is complete')
+  })
+
+  test('a first note carries no change marks', () => {
+    expect(modelNote(assess(calmSample({ load1: 40 }), THRESHOLDS))).toContain('- cpu load 40.0/16 cores [crit]')
+  })
+
+  test('a later note marks what is new, worse, eased and unchanged', () => {
+    const disk = (mount: string, usedPercent: number): Sample['disks'][number] =>
+      ({ mount, device: '/dev/a', usedPercent, freeBytes: 200 * 1024 ** 3 })
+    const before = assess(calmSample({ load1: 40, disks: [disk('/', 92), disk('/data', 92)] }), THRESHOLDS)
+    const after = assess(calmSample({ load1: 20, memAvailableKiB: 1 * GIB_KIB, disks: [disk('/', 98), disk('/data', 92)] }), THRESHOLDS)
+
+    const note = modelNote(after, pressureLevels(before))
+
+    expect(note).toContain('- cpu load 20.0/16 cores [warn, was crit]')
+    expect(note).toContain('- memory 1.0G available (3%) [crit, new]')
+    expect(note).toContain('- disk / 98% used (200.0G free) [crit, was warn]')
+    expect(note).toContain('- disk /data 92% used (200.0G free) [warn, unchanged]')
+  })
+
+  test('a resource that recovered while another stays is named as back to normal', () => {
+    const fullDisk = { mount: '/', device: '/dev/a', usedPercent: 98, freeBytes: 18 * 1024 ** 3 }
+    const before = assess(calmSample({ load1: 40, disks: [fullDisk] }), THRESHOLDS)
+    const after = assess(calmSample({ disks: [fullDisk] }), THRESHOLDS)
+
+    const note = modelNote(after, pressureLevels(before))
+
+    expect(note).toContain('- cpu load 2.0/16 cores [back to normal; its earlier constraint no longer applies]')
+    expect(note).toContain('- disk / 98% used (18.0G free) [crit, unchanged]')
+    expect(note).not.toContain('parallel builds')
+  })
+
+  test('a recovered resource is not said to lift a constraint that another of its kind still gives', () => {
+    const stalled = { someAvg10: 30, fullAvg10: 0 }
+    const before = assess(calmSample({ memAvailableKiB: 1 * GIB_KIB, psiMemory: stalled }), THRESHOLDS)
+    const after = assess(calmSample({ psiMemory: stalled }), THRESHOLDS)
+
+    const note = modelNote(after, pressureLevels(before))
+
+    expect(note).toMatch(/- memory \S+ available \(\d+%\) \[back to normal\]\n/)
+    expect(note).toContain('avoid memory-heavy jobs')
+  })
+
+  test('a recovered resource with no reading left is named by its key', () => {
+    const a = assess(calmSample({ load1: 40 }), THRESHOLDS)
+    expect(modelNote(a, new Map([['disk:/gone', 'warn']]))).toContain('- disk:/gone [back to normal')
+  })
+
+  test('a reminder marks every line unchanged', () => {
+    const a = assess(calmSample({ load1: 40 }), THRESHOLDS)
+    expect(modelNote(a, pressureLevels(a))).toContain('- cpu load 40.0/16 cores [crit, unchanged]')
+  })
 })
 
 describe('stabilise', () => {
@@ -283,11 +358,231 @@ describe('stabilise', () => {
   })
 })
 
+describe('out-of-memory kills', () => {
+  const T0 = 1_000_000
+  const baseline = observeOom(NO_OOM, 7, T0)
+  const killed = observeOom(baseline, 8, T0)
+
+  test('the first reading is a baseline: kills from before are not told', () => {
+    expect(oomFinding(baseline, T0)).toBe(null)
+    expect(oomNews(baseline, undefined, 0, T0)).toBe(null)
+  })
+
+  test('a rise shows as critical until the hold has passed', () => {
+    expect(oomFinding(killed, T0)).toEqual({
+      resource: 'memory:oom',
+      level: 'crit',
+      text: 'out of memory: the kernel killed 1 process in the last 2 minutes',
+      gauge: { label: 'OOM', fraction: null, value: '1 killed' },
+    })
+    expect(oomFinding(killed, T0 + OOM_HOLD_MS - 1)?.level).toBe('crit')
+    expect(oomFinding(killed, T0 + OOM_HOLD_MS)).toBe(null)
+  })
+
+  test('kills inside the hold add up; one after it starts a new count', () => {
+    const again = T0 + 60_000
+    const twice = observeOom(killed, 10, again)
+    expect(oomFinding(twice, again)?.text).toBe('out of memory: the kernel killed 3 processes, the latest in the last 2 minutes')
+
+    const later = again + OOM_HOLD_MS
+    const quiet = observeOom(twice, 10, later - 5_000)
+    expect(oomFinding(observeOom(quiet, 11, later), later)?.text).toContain('killed 1 process in')
+  })
+
+  test('the hold counts from the reading before the kill, so "in the last 2 minutes" is true at any sampling interval', () => {
+    const slowRead = T0 + 300_000
+    const afterLongGap = observeOom(baseline, 8, slowRead)
+    expect(oomFinding(afterLongGap, slowRead)).toBe(null)
+    expect(oomNews(afterLongGap, undefined, 0, slowRead)).toBe(null)
+    expect(oomNews(afterLongGap, undefined, 1, slowRead)?.text).toContain('while this command ran')
+
+    const afterShortGap = observeOom(observeOom(baseline, 7, slowRead - 5_000), 8, slowRead)
+    expect(oomFinding(afterShortGap, slowRead)?.level).toBe('crit')
+    expect(oomFinding(afterShortGap, slowRead - 5_000 + OOM_HOLD_MS)).toBe(null)
+  })
+
+  test('a reading no higher than the last changes nothing, so a late read cannot count a kill twice', () => {
+    const watch = observeOom(baseline, 9, T0)
+    expect(observeOom(watch, 8, T0 + 1)).toEqual(watch)
+    expect(observeOom(watch, 9, T0 + 1)).toEqual({ ...watch, readAt: T0 + 1 })
+    expect(oomFinding(observeOom(observeOom(watch, 8, T0 + 1), 9, T0 + 2), T0 + 2)?.text).toContain('killed 2 processes')
+  })
+
+  test('without a counter there is nothing to show or tell', () => {
+    expect(oomFinding(NO_OOM, T0)).toBe(null)
+    expect(oomNews(NO_OOM, undefined, 1, T0)).toBe(null)
+  })
+
+  test('a loop is told a recent kill once, and again only when a new run of kills starts', () => {
+    expect(oomNews(killed, undefined, 0, T0)?.text).toBe('out of memory: the kernel killed 1 process in the last 2 minutes')
+    expect(oomNews(killed, 8, 0, T0)).toBe(null)
+
+    // A neighbour that keeps being killed is one run: it is not told kill by kill.
+    const sameRun = observeOom(killed, 9, T0 + 30_000)
+    expect(oomNews(sameRun, 8, 0, T0 + 30_000)).toBe(null)
+
+    const later = T0 + 30_000 + OOM_HOLD_MS
+    expect(oomNews(sameRun, undefined, 0, later)).toBe(null)
+    const quiet = observeOom(sameRun, 9, later - 5_000)
+    expect(oomNews(observeOom(quiet, 10, later), 8, 0, later)?.level).toBe('crit')
+  })
+
+  test('a kill while a loop\'s own command ran is told with its result, however long ago it was', () => {
+    const muchLater = T0 + OOM_HOLD_MS * 3
+
+    expect(oomNews(killed, undefined, 1, muchLater)).toEqual({
+      resource: 'memory:oom',
+      level: 'crit',
+      text: 'out of memory: the kernel killed 1 process while this command ran',
+      gauge: { label: 'OOM', fraction: null, value: '1 killed' },
+    })
+    expect(oomNews(observeOom(killed, 10, T0 + 1), 8, 2, T0 + 1)?.text).toBe('out of memory: the kernel killed 2 processes while this command ran')
+  })
+
+  test('two commands of one loop that ran through the same kill tell it once', () => {
+    expect(oomNews(killed, 8, 1, T0)).toBe(null)
+  })
+
+  test('the note tells an agent not to rerun the killed command unchanged', () => {
+    const kill = oomNews(killed, undefined, 1, T0)
+    const findings = [...assess(calmSample(), THRESHOLDS).findings, ...(kill === null ? [] : [kill])]
+
+    const note = modelNote(fromFindings(findings))
+
+    expect(note).toContain('CRIT')
+    expect(note).toContain('exit code 137')
+    expect(note).toContain('do not rerun it unchanged')
+  })
+})
+
+describe('what a loop has heard', () => {
+  const pressure = assess(calmSample({ load1: 40 }), THRESHOLDS)
+  const told = decide(undefined, { signature: signature(pressure), level: pressure.level, levels: pressureLevels(pressure) }, 5_000, 600_000).told
+  const warned: Heard = { told, killCount: 3, isWarned: true, isStale: false }
+  const MAIN = 'main'
+
+  test('is kept with the conversation and read back as it was, without the kill count', () => {
+    const loops = new Map([[MAIN, warned], ['sub-1', { ...UNHEARD, isWarned: true, isStale: true }]])
+
+    const record = toRecord('s1', loops)
+
+    expect(record).toEqual({
+      sessionId: 's1',
+      loops: {
+        main: { levels: { cpu: 'crit' }, at: 5_000, isWarned: true, isStale: false },
+        'sub-1': { levels: null, at: 0, isWarned: true, isStale: true },
+      },
+    })
+    // Through JSON, as a transcript holds it.
+    const back = fromRecord(JSON.parse(JSON.stringify(record)), 's1')
+    expect(back.get(MAIN)).toEqual({ ...warned, killCount: undefined })
+    expect(back.get('sub-1')).toEqual({ ...UNHEARD, isWarned: true, isStale: true })
+  })
+
+  test('a record of another conversation, or a value that is no record, is not taken over', () => {
+    const record = toRecord('s1', new Map([[MAIN, warned]]))
+
+    expect(fromRecord(record, 's2').size).toBe(0)
+    expect(fromRecord(undefined, 's1').size).toBe(0)
+    expect(fromRecord('disk crit', 's1').size).toBe(0)
+    expect(fromRecord({ sessionId: 's1', loops: [] }, 's1').size).toBe(0)
+  })
+
+  test('an entry the mod did not write is left out, and the rest kept', () => {
+    const loops = {
+      main: { levels: { cpu: 'crit' }, at: 5_000, isWarned: true, isStale: false },
+      wrongLevel: { levels: { cpu: 'purple' }, at: 1, isWarned: true, isStale: false },
+      wrongTime: { levels: null, at: 'soon', isWarned: true, isStale: false },
+      wrongFlag: { levels: null, at: 1, isWarned: 'yes', isStale: false },
+      notAnEntry: 7,
+    }
+
+    expect([...fromRecord({ sessionId: 's1', loops }, 's1').keys()]).toEqual([MAIN])
+  })
+
+  test('a loop with nothing left to remember is dropped', () => {
+    const loops = new Map([['sub-1', warned]])
+
+    remember(loops, 'sub-1', UNHEARD, MAIN)
+
+    expect(loops.size).toBe(0)
+  })
+
+  test('a record whose conversation is not in question is taken whatever id it bears, as a fork brings it', () => {
+    const record = toRecord('parent', new Map([[MAIN, warned]]))
+    expect(fromRecord(record, null).get(MAIN)?.isWarned).toBe(true)
+  })
+
+  test('past the cap the loop that heard something longest ago gives way', () => {
+    const loops = new Map<string, Heard>()
+    for (let i = 1; i <= MAX_LOOPS; i += 1) remember(loops, `agent-${i}`, warned, MAIN)
+    remember(loops, 'agent-1', { ...warned, isStale: true }, MAIN)
+
+    expect(remember(loops, 'late', warned, MAIN)).toBe('agent-2')
+    expect(loops.has('agent-1')).toBe(true)
+  })
+
+  test('past the cap the oldest loop gives way, never the main loop', () => {
+    const loops = new Map<string, Heard>()
+    remember(loops, MAIN, warned, MAIN)
+    for (let i = 1; i <= MAX_LOOPS; i += 1) remember(loops, `agent-${i}`, warned, MAIN)
+
+    expect(loops.size).toBe(MAX_LOOPS)
+    expect(loops.has(MAIN)).toBe(true)
+    expect(loops.has('agent-1')).toBe(false)
+    expect(loops.has(`agent-${MAX_LOOPS}`)).toBe(true)
+  })
+})
+
+describe('whose call a note may go out with', () => {
+  // The origins as a real session (2.1.358) raised them.
+  const engine = { plugin: 'engine', tier: 'core' }
+  const pluginsOwnCall = { plugin: 'kept-probe', tier: 'user', pluginId: 'kept-probe@inline' }
+  const agentThePluginSpawned = { plugin: 'kept-probe', tier: 'user' }
+
+  test('a call of any loop is read by a model, that of an agent a plugin spawned included', () => {
+    expect(reachesModel(engine, undefined)).toBe(true)
+    expect(reachesModel(engine, 'sub-1')).toBe(true)
+    expect(reachesModel(agentThePluginSpawned, 'sub-1')).toBe(true)
+  })
+
+  test('a call a plugin made itself goes back to that plugin, whichever loop it was made in', () => {
+    expect(reachesModel(pluginsOwnCall, undefined)).toBe(false)
+    expect(reachesModel(pluginsOwnCall, 'sub-1')).toBe(false)
+  })
+})
+
+describe('the kept copy of what loops heard', () => {
+  test('a write that failed is tried again', async () => {
+    let isBroken = true
+    const written: unknown[] = []
+    const logs: string[] = []
+    const engine = {
+      state: {
+        set: async (_: unknown, value: unknown) => {
+          if (isBroken) throw new Error('state broke')
+          written.push(value)
+        },
+      },
+      ui: { log: (text: string) => { logs.push(text) } },
+    } as unknown as EngineInterface
+    const kept = { ...emptyKept(), sessionId: 's1' }
+    hear(kept, 'main', { ...UNHEARD, isWarned: true }, 'main')
+
+    await keep(engine, kept)
+    isBroken = false
+    await keep(engine, kept)
+
+    expect(logs.join()).toContain('state broke')
+    expect(written.length).toBe(1)
+  })
+})
+
 describe('decide', () => {
   const REMIND = 600_000
-  const warn = { signature: 'disk:/=warn', level: 'warn' as const }
-  const crit = { signature: 'disk:/=crit', level: 'crit' as const }
-  const ok = { signature: '', level: 'ok' as const }
+  const warn = { signature: 'disk:/=warn', level: 'warn' as const, levels: new Map([['disk:/', 'warn' as const]]) }
+  const crit = { signature: 'disk:/=crit', level: 'crit' as const, levels: new Map([['disk:/', 'crit' as const]]) }
+  const ok = { signature: '', level: 'ok' as const, levels: new Map<string, never>() }
 
   test('a new loop on a calm machine hears nothing', () => {
     expect(decide(undefined, ok, 0, REMIND)).toEqual({ send: false, told: undefined })
@@ -314,6 +609,10 @@ describe('decide', () => {
   test('a steady warning is not repeated', () => {
     const told = decide(undefined, warn, 0, REMIND).told
     expect(decide(told, warn, REMIND * 10, REMIND).send).toBe(false)
+  })
+
+  test('after a compaction a warned loop is told the state even when calm', () => {
+    expect(decide(undefined, ok, 0, REMIND, true)).toEqual({ send: true, told: undefined })
   })
 })
 

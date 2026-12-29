@@ -1,11 +1,20 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
+import type { HeardRecord } from '../types'
+
+import { MAX_LOOPS } from './heard'
+import { OOM_HOLD_MS } from './oom'
 import { recoverySamples } from './stabilise'
 
 /** `/proc/stat` with this many tasks running besides the reader itself. */
 function procStat(runQueue: number): string {
   return `cpu  1 2 3 4\nprocs_running ${runQueue + 1}\nprocs_blocked 0\n`
+}
+
+/** `/proc/vmstat` with this many out-of-memory kills since boot. */
+function vmstat(oomKills: number): string {
+  return `nr_free_pages 100\noom_kill ${oomKills}\npgfault 1\n`
 }
 
 const FILES: Record<string, string> = {
@@ -15,6 +24,7 @@ const FILES: Record<string, string> = {
   '/proc/pressure/memory': 'some avg10=0.00 avg60=0 avg300=0 total=0\nfull avg10=0.00 avg60=0 avg300=0 total=0\n',
   '/proc/pressure/io': 'some avg10=0.00 avg60=0 avg300=0 total=0\nfull avg10=0.00 avg60=0 avg300=0 total=0\n',
   '/proc/stat': procStat(2),
+  '/proc/vmstat': vmstat(0),
 }
 
 const DF_HEADER = 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
@@ -41,14 +51,44 @@ type FakeOptions = {
   ran?: (readonly string[])[]
   /** Files read instead of the calm machine's, by path. */
   files?: () => Record<string, string>
+  toasts?: string[]
+  /** Every path the mod read. */
+  reads?: string[]
+  /** What happens while the tool beneath the mod runs, given the id of its call. */
+  onTool?: (toolUseId: string) => void | Promise<void>
+  /** What `$.state` holds of what agents were told, as a resume or a reload finds it. */
+  kept?: () => unknown
+  /** Every record of what agents were told that the mod kept, with how long each lasts. */
+  keptWrites?: { value: unknown; lasts: string | undefined }[]
+  /** The session the engine says is bound after a `/clear` or a resume; counted up when not given. */
+  nextSessionId?: () => string
 }
 
-/** Stands for the engine beneath the mod: a fake machine, a status line, a tool that answers. */
+/** Stands for the engine beneath the mod, with a clock the test moves. */
 const fakeEngine = (on: On, options: FakeOptions): ReturnType<typeof mock.clock> => {
   const clock = mock.clock(on)
+  fakeMachine(on, options)
+  return clock
+}
+
+/** The engine beneath the mod but for its clock: a fake machine, a status line, a tool that answers. */
+const fakeMachine = (on: On, options: FakeOptions): void => {
+  let sessions = 1
+  let sessionId = 's1'
+  on('session.id', () => ({ value: sessionId }))
+  const kept = options.kept
+  if (kept !== undefined) on('state.get', (_, e, next) => (e.key === 'heard' ? { value: { value: kept(), version: 1 } } : next(e)))
+  const keptWrites = options.keptWrites
+  if (keptWrites !== undefined) {
+    on('state.set', (_, e, next) => {
+      if (e.key === 'heard') keptWrites.push({ value: e.value, lasts: e.lasts })
+      return next(e)
+    })
+  }
   on('fs.read', (_, e) => {
     // A Windows host hands Linux paths back as `C:\proc\loadavg`; read them as `/proc/loadavg`.
     const path = e.path.replace(/^[A-Za-z]:/, '').replaceAll('\\', '/')
+    options.reads?.push(path)
     const text = options.files?.()[path] ?? FILES[path]
     if (text === undefined) throw new Error(`ENOENT ${e.path}`)
     return { value: text }
@@ -70,19 +110,29 @@ const fakeEngine = (on: On, options: FakeOptions): ReturnType<typeof mock.clock>
     options.statuses?.push(e.text)
     return { value: undefined }
   })
-  on('ui.toast', () => ({ value: undefined }))
+  on('ui.toast', (_, e) => {
+    options.toasts?.push(e.text)
+    return { value: undefined }
+  })
   on('ui.log', (_, e) => {
     options.logs?.push(e.text)
     return { value: undefined }
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  // After a /clear or a resume the process goes on under another session id.
+  on('session.end', (_, e) => {
+    if (e.reason === 'clear' || e.reason === 'resume') {
+      sessions += 1
+      sessionId = options.nextSessionId?.() ?? `s${sessions}`
+    }
+    return { sessionId: e.sessionId }
+  })
   on('session.compact', (_, e) => (e.trigger === 'manual' && e.instructions === 'skip' ? { skip: 'blocked' } : { messages: [SUMMARY] }))
-  on('tool.call', () => {
+  on('tool.call', async (_, e) => {
     if (options.isToolBroken === true) throw new Error('tool broke')
+    await options.onTool?.(e.tool_use_id)
     return options.isToolDenied === true ? { deny: 'refused' } : { result: {} }
   })
-  return clock
 }
 
 const SUMMARY = { role: 'user' as const, text: 'summary', toolUses: [] }
@@ -175,6 +225,27 @@ test('recovery is told on the next sample; a steady critical state is re-told af
   expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).context).toBe(undefined)
 })
 
+test('a resource that recovers while another stays under pressure is named as back to normal', async ($, on) => {
+  let runQueue = 2
+  const clock = fakeEngine(on, { df: () => DF_FULL, files: () => ({ '/proc/stat': procStat(runQueue) }) })
+  const note = async (): Promise<string | undefined> => (await $.tool.call({ tool: 'Bash', command: 'ls' })).context?.join('\n')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await note()).toContain('- disk / 98% used (8.6G free) [crit]')
+
+  runQueue = 40
+  await clock.advance(SAMPLE_INTERVAL_MS * 4)
+  const risen = await note()
+  expect(risen).toMatch(/- cpu load \S+ cores \[(warn|crit), new\]/)
+  expect(risen).toContain('- disk / 98% used (8.6G free) [crit, unchanged]')
+
+  runQueue = 2
+  await clock.advance(120_000)
+  const eased = await note()
+  expect(eased).toMatch(/- cpu load \S+ cores \[back to normal/)
+  expect(eased).toContain('- disk / 98% used (8.6G free) [crit, unchanged]')
+})
+
 test('Linux: a sudden CPU overload reaches the agents within two samples, not after the 1-minute average', async ($, on) => {
   let runQueue = 2
   const clock = fakeEngine(on, { df: () => DF_CALM, files: () => ({ '/proc/stat': procStat(runQueue) }) })
@@ -241,12 +312,184 @@ test('Linux: a sample without /proc/stat does not restart the run-queue average 
   await ui.unmount()
 })
 
+/** A machine whose kill count the test moves; `duringTool` is what happens while a command runs. */
+const killable = (on: On, extra: Partial<FakeOptions> = {}): { clock: ReturnType<typeof mock.clock>; kill: () => void } => {
+  let oomKills = 4
+  const clock = fakeEngine(on, { df: () => DF_CALM, files: () => ({ '/proc/vmstat': vmstat(oomKills) }), ...extra })
+  return { clock, kill: () => { oomKills += 1 } }
+}
+
+const KILLED_BY_COMMAND = '- out of memory: the kernel killed 1 process while this command ran [crit]'
+const KILLED_RECENTLY = '- out of memory: the kernel killed 1 process in the last 2 minutes [crit]'
+
+test('Linux: a command killed for memory comes back with the reason, and the end of the alert takes no advice back', async ($, on) => {
+  let isKilling = false
+  const machine = killable(on, { onTool: () => { if (isKilling) machine.kill() } })
+  const note = async (): Promise<string | undefined> => (await $.tool.call({ tool: 'Bash', command: 'make' })).context?.join('\n')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await note()).toBe(undefined)
+
+  // No sample runs in between: the result of the killed command itself carries the reason.
+  isKilling = true
+  const killed = await note()
+  isKilling = false
+  expect(killed).toContain(KILLED_BY_COMMAND)
+  expect(killed).toContain('exit code 137')
+  const ui = await $.ui.mount(STATUS_LINE)
+  expect((await ui.find({ type: 'Text', text: /^1 killed$/ }))?.props.color).toBe('error')
+  expect(await note()).toBe(undefined)
+
+  // The advice is about the command, not the machine: nothing later says it no longer applies.
+  await machine.clock.advance(OOM_HOLD_MS)
+  expect(await note()).toBe(undefined)
+  expect(await ui.find({ type: 'Text', text: /^1 killed$/ })).toBe(undefined)
+  await ui.unmount()
+})
+
+test('Linux: a kill early in a long command is still told when the command returns', async ($, on) => {
+  const machine = killable(on, {
+    onTool: async () => {
+      machine.kill()
+      await machine.clock.advance(OOM_HOLD_MS + SAMPLE_INTERVAL_MS)
+    },
+  })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const result = await $.tool.call({ tool: 'Bash', command: 'make -k' })
+
+  expect(result.context?.join('\n')).toContain(KILLED_BY_COMMAND)
+})
+
+test('Linux: a second killed command is told although the first kill is still recent', async ($, on) => {
+  const machine = killable(on, { onTool: () => machine.kill() })
+  const note = async (): Promise<string | undefined> => (await $.tool.call({ tool: 'Bash', command: 'make' })).context?.join('\n')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  expect(await note()).toContain(KILLED_BY_COMMAND)
+  expect(await note()).toContain(KILLED_BY_COMMAND)
+})
+
+test('Linux: a kill that no command of theirs ran through is told to each loop once while it is recent', async ($, on) => {
+  const machine = killable(on)
+  const prompted: (readonly string[] | undefined)[] = []
+  on('prompt.submit', (_, e) => {
+    prompted.push(e.context)
+    return { text: e.text, context: e.context ?? [] }
+  })
+  const note = async (agentId?: string): Promise<string | undefined> =>
+    (await $.tool.call({ tool: 'Read', file_path: '/a', ...(agentId === undefined ? {} : { agentId }) })).context?.join('\n')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  machine.kill()
+  await machine.clock.advance(SAMPLE_INTERVAL_MS)
+
+  await $.prompt.submit({ text: 'go on', wait: true, origin: { kind: 'composer' } })
+  expect(prompted.at(-1)?.join('\n')).toContain(KILLED_RECENTLY)
+  expect(await note()).toBe(undefined)
+  expect(await note('sub-1')).toContain(KILLED_RECENTLY)
+  expect(await note('sub-1')).toBe(undefined)
+
+  await machine.clock.advance(OOM_HOLD_MS)
+  expect(await note('sub-2')).toBe(undefined)
+})
+
+test('Linux: a kill during a command that began before the first sample finished is not taken for the baseline', async ($, on) => {
+  let finishDf: (text: string) => void = () => {}
+  const machine = killable(on, { df: () => new Promise<string>(resolve => { finishDf = resolve }), onTool: () => machine.kill() })
+  const note = async (): Promise<string | undefined> => (await $.tool.call({ tool: 'Bash', command: 'make' })).context?.join('\n')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'make' })
+  finishDf(DF_CALM)
+  await machine.clock.advance(SAMPLE_INTERVAL_MS)
+
+  expect(await $.tool.call({ tool: 'Read', file_path: '/a' }).then(r => r.context?.join('\n'))).toContain(KILLED_RECENTLY)
+  expect(await note()).toContain(KILLED_BY_COMMAND)
+})
+
+test('Linux: kills from before the session are not reported', async ($, on) => {
+  const clock = fakeEngine(on, { df: () => DF_CALM, files: () => ({ '/proc/vmstat': vmstat(7) }) })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(SAMPLE_INTERVAL_MS)
+
+  expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).context).toBe(undefined)
+})
+
+test('Linux: a kernel without the kill counter is reported once and tells nothing', async ($, on) => {
+  const logs: string[] = []
+  const clock = fakeEngine(on, { df: () => DF_CALM, logs, files: () => ({ '/proc/vmstat': 'nr_free_pages 100\n' }) })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(SAMPLE_INTERVAL_MS)
+
+  expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).context).toBe(undefined)
+  expect(logs.filter(l => l.includes('/proc/vmstat'))).toHaveLength(1)
+})
+
+test('Linux: a second kill right after the first shows on the band at once', async ($, on) => {
+  let isKilling = false
+  const machine = killable(on, { onTool: () => { if (isKilling) machine.kill() } })
+  const shown: string[] = []
+  on('state.set', (_, e, next) => {
+    if (e.key === 'band') shown.push(JSON.stringify(e.value))
+    return next(e)
+  })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'make' })
+  // The clock stands still: both kills fall between readings taken at the same moment.
+  isKilling = true
+  await $.tool.call({ tool: 'Bash', command: 'make' })
+  expect(shown.at(-1)).toContain('1 killed')
+  await $.tool.call({ tool: 'Bash', command: 'make' })
+
+  expect(shown.at(-1)).toContain('2 killed')
+})
+
+test('Linux: a kill toasts once, whichever of the tool call and the sampler sees it first', async ($, on) => {
+  const toasts: string[] = []
+  const machine = killable(on, { toasts })
+  const killToasts = (): number => toasts.filter(t => t.includes('out of memory')).length
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  machine.kill()
+  await $.tool.call({ tool: 'Bash', command: 'make' })
+  await machine.clock.advance(SAMPLE_INTERVAL_MS)
+  expect(killToasts()).toBe(1)
+
+  await machine.clock.advance(OOM_HOLD_MS)
+  machine.kill()
+  await machine.clock.advance(SAMPLE_INTERVAL_MS)
+  await $.tool.call({ tool: 'Bash', command: 'make' })
+  expect(killToasts()).toBe(2)
+})
+
+test('macOS: the kill count is Linux\'s alone, and is neither read nor told', async ($, on) => {
+  const reads: string[] = []
+  const machine = killable(on, {
+    platform: 'macos',
+    reads,
+    df: () => `${DF_HEADER}/dev/disk3s5 970000000 400000000 570000000 42% /System/Volumes/Data\n`,
+    run: argv => (argv[0] === '/usr/sbin/sysctl' ? MAC_SYSCTL : argv[0] === '/usr/bin/top' ? MAC_TOP : MAC_VM_STAT),
+    onTool: () => machine.kill(),
+  })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const result = await $.tool.call({ tool: 'Bash', command: 'make' })
+
+  expect(result.context?.join('\n') ?? '').not.toContain('out of memory')
+  expect(reads.filter(path => path.startsWith('/proc'))).toEqual([])
+})
+
 test('a prompt to the main loop carries the note', async ($, on) => {
   fakeEngine(on, { df: () => DF_FULL })
   const seen: (readonly string[] | undefined)[] = []
   on('prompt.submit', (_, e) => {
     seen.push(e.context)
-    return { text: e.text }
+    return { text: e.text, context: e.context ?? [] }
   })
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -292,7 +535,7 @@ test('a tick while a sample is still running is skipped', async ($, on) => {
   expect(dfRuns).toBe(2)
 })
 
-test('a finished subagent is forgotten, so a resumed one is told again', async ($, on) => {
+test('a finished subagent that is resumed under pressure is told again', async ($, on) => {
   fakeEngine(on, { df: () => DF_FULL })
   on('agent.report', (_, e) => ({ text: e.text }))
 
@@ -461,6 +704,413 @@ test('after a compaction the compacted loop is told again; a precompute or a ski
 
   await $.session.compact({ trigger: 'auto', agentId: 'sub-1', messages: [SUMMARY] })
   expect(await isTold('sub-1')).toBe(true)
+})
+
+// Seen in use: a summary kept "disk 93%" as a standing rule, hours after the note that ended it.
+test('after a compaction a loop that was warned hears that the machine is back to normal, each time', async ($, on) => {
+  let df = DF_FULL
+  const clock = fakeEngine(on, { df: () => df })
+  const note = async (): Promise<string | undefined> => (await $.tool.call({ tool: 'Bash', command: 'ls' })).context?.join('\n')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await note()).toContain('disk / 98% used')
+  df = DF_CALM
+  await clock.advance(SAMPLE_INTERVAL_MS * recoverySamples(SAMPLE_INTERVAL_MS))
+  expect(await note()).toContain('back to normal')
+  expect(await note()).toBe(undefined)
+
+  await $.session.compact({ trigger: 'auto', messages: [SUMMARY] })
+  expect(await note()).toContain('back to normal')
+  expect(await note()).toBe(undefined)
+
+  await $.session.compact({ trigger: 'manual', messages: [SUMMARY] })
+  expect(await note()).toContain('back to normal')
+})
+
+// The summary may keep "cpu and disk" from a note whose cpu part has since ended.
+test('after a compaction under pressure the restated note says its list is complete', async ($, on) => {
+  fakeEngine(on, { df: () => DF_FULL })
+  const note = async (): Promise<string | undefined> => (await $.tool.call({ tool: 'Bash', command: 'ls' })).context?.join('\n')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await note()).not.toContain('This list is complete')
+  await $.session.compact({ trigger: 'auto', messages: [SUMMARY] })
+
+  expect(await note()).toContain('- disk / 98% used (8.6G free) [crit]\nThis list is complete: constraints from earlier notes about any other resource no longer apply.')
+})
+
+test('a loop that was never warned hears nothing after a compaction', async ($, on) => {
+  fakeEngine(on, { df: () => DF_CALM })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.compact({ trigger: 'auto', messages: [SUMMARY] })
+
+  expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).context).toBe(undefined)
+})
+
+test('a cleared conversation is not retold an earlier warning after a compaction; a finished subagent that was warned, once resumed, is', async ($, on) => {
+  let df = DF_FULL
+  const clock = fakeEngine(on, { df: () => df })
+  on('agent.report', (_, e) => ({ text: e.text }))
+  const note = async (agentId?: string): Promise<string | undefined> =>
+    (await $.tool.call({ tool: 'Bash', command: 'ls', ...(agentId === undefined ? {} : { agentId }) })).context?.join('\n')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await note()).toContain('disk / 98% used')
+  expect(await note('sub-1')).toContain('disk / 98% used')
+  df = DF_CALM
+  await clock.advance(SAMPLE_INTERVAL_MS * recoverySamples(SAMPLE_INTERVAL_MS))
+
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
+  await $.agent.report({ agentId: 'sub-1', subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'done' })
+  await $.session.compact({ trigger: 'auto', messages: [SUMMARY] })
+  await $.session.compact({ trigger: 'auto', agentId: 'sub-1', messages: [SUMMARY] })
+
+  expect(await note()).toBe(undefined)
+  expect(await note('sub-1')).toContain('back to normal')
+})
+
+// A resumed agent goes on with its transcript, the warning included.
+test('a finished subagent resumed on a calm machine hears once that the pressure is over, if it was warned', async ($, on) => {
+  let df = DF_FULL
+  const clock = fakeEngine(on, { df: () => df })
+  on('agent.report', (_, e) => ({ text: e.text }))
+  const note = async (agentId: string): Promise<string | undefined> =>
+    (await $.tool.call({ tool: 'Bash', command: 'ls', agentId })).context?.join('\n')
+  const report = async (agentId: string): Promise<void> => {
+    await $.agent.report({ agentId, subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'done' })
+  }
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await note('sub-1')).toContain('disk / 98% used')
+  await report('sub-1')
+  df = DF_CALM
+  await clock.advance(SAMPLE_INTERVAL_MS * recoverySamples(SAMPLE_INTERVAL_MS))
+  await report('never-warned')
+
+  expect(await note('sub-1')).toContain('back to normal')
+  expect(await note('sub-1')).toBe(undefined)
+  expect(await note('never-warned')).toBe(undefined)
+})
+
+/** Stands for the engine starting an agent: keeps the task it was given, answers with its id. */
+const fakeSpawn = (on: On, agentId: string): string[] => {
+  const prompts: string[] = []
+  on('agent.spawn', (_, e) => {
+    prompts.push(e.prompt)
+    return { model: 'test-model', agentId }
+  })
+  return prompts
+}
+
+const TASK = {
+  tool_use_id: 'toolu_1',
+  prompt: 'run the test suite',
+  description: 'tests',
+  subagentType: 'general-purpose',
+  provider: { plugin: 'engine', tier: 'core' },
+  parentModel: 'test-model',
+  background: false,
+  fork: false,
+} as const
+
+test('a subagent started under pressure has the note in its task and is not told again by its first tool result', async ($, on) => {
+  fakeEngine(on, { df: () => DF_FULL })
+  const prompts = fakeSpawn(on, 'sub-9')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.agent.spawn(TASK)
+
+  expect(prompts.at(-1)).toContain('run the test suite\n\nbackpressure: this machine is under resource pressure (CRIT)')
+  expect(prompts.at(-1)).toContain('- disk / 98% used (8.6G free) [crit]')
+  expect((await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'sub-9' })).context).toBe(undefined)
+})
+
+test('a subagent started on a calm machine, or before the first sample, gets its task as written', async ($, on) => {
+  let df = DF_FULL
+  fakeEngine(on, { df: () => df })
+  const prompts = fakeSpawn(on, 'sub-9')
+
+  await $.agent.spawn(TASK)
+  df = DF_CALM
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.agent.spawn(TASK)
+
+  expect(prompts).toEqual(['run the test suite', 'run the test suite'])
+})
+
+const FORK = { ...TASK, subagentType: 'fork', fork: true } as const
+
+test('a fork holds what its parent was told: standing pressure is not repeated, and the recovery is announced', async ($, on) => {
+  let df = DF_FULL
+  const clock = fakeEngine(on, { df: () => df })
+  const prompts = fakeSpawn(on, 'fork-1')
+  const note = async (agentId?: string): Promise<string | undefined> =>
+    (await $.tool.call({ tool: 'Bash', command: 'ls', ...(agentId === undefined ? {} : { agentId }) })).context?.join('\n')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await note()).toContain('disk / 98% used')
+  await $.agent.spawn(FORK)
+  expect(prompts).toEqual(['run the test suite'])
+  expect(await note('fork-1')).toBe(undefined)
+
+  df = DF_CALM
+  await clock.advance(SAMPLE_INTERVAL_MS * recoverySamples(SAMPLE_INTERVAL_MS))
+  expect(await note('fork-1')).toContain('back to normal')
+})
+
+test('a fork started after a recovery its parent has not heard of reads it with its task', async ($, on) => {
+  let df = DF_FULL
+  const clock = fakeEngine(on, { df: () => df })
+  const prompts = fakeSpawn(on, 'fork-1')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'parent' })
+  df = DF_CALM
+  await clock.advance(SAMPLE_INTERVAL_MS * recoverySamples(SAMPLE_INTERVAL_MS))
+  await $.agent.spawn({ ...FORK, parentAgentId: 'parent' })
+  await $.agent.spawn(FORK)
+
+  expect(prompts[0]).toContain('back to normal')
+  // Forked from the main loop, which never was warned.
+  expect(prompts[1]).toBe('run the test suite')
+})
+
+test('a resumed subagent keeps its message as written and is told by its first tool result', async ($, on) => {
+  fakeEngine(on, { df: () => DF_FULL })
+  const prompts = fakeSpawn(on, 'sub-9')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.agent.spawn({ ...TASK, resume: { agentId: 'sub-9' } })
+
+  expect(prompts).toEqual(['run the test suite'])
+  expect((await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'sub-9' })).context).toBeDefined()
+})
+
+test('a workflow agent, whose task a hook cannot always change, is still told by its first tool result', async ($, on) => {
+  fakeEngine(on, { df: () => DF_FULL })
+  const prompts = fakeSpawn(on, 'sub-9')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.agent.spawn({ ...TASK, workflow: { runId: 'wf_1', agentIndex: 1 } })
+
+  expect(prompts.at(-1)).toContain('backpressure: this machine is under resource pressure (CRIT)')
+  expect((await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'sub-9' })).context?.join('\n')).toContain('disk / 98% used')
+})
+
+test('a subagent briefed at its start hears the recovery, and again after its compaction', async ($, on) => {
+  let df = DF_FULL
+  const clock = fakeEngine(on, { df: () => df })
+  fakeSpawn(on, 'sub-9')
+  const note = async (): Promise<string | undefined> =>
+    (await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'sub-9' })).context?.join('\n')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.agent.spawn(TASK)
+  df = DF_CALM
+  await clock.advance(SAMPLE_INTERVAL_MS * recoverySamples(SAMPLE_INTERVAL_MS))
+  expect(await note()).toContain('back to normal')
+
+  await $.session.compact({ trigger: 'auto', agentId: 'sub-9', messages: [SUMMARY] })
+  expect(await note()).toContain('back to normal')
+})
+
+const WARNED_OF_DISK: HeardRecord = {
+  sessionId: 's1',
+  loops: { main: { levels: { 'disk:/': 'crit' }, at: 0, isWarned: true, isStale: false } },
+}
+
+test('what a loop was told is kept with the conversation', async ($, on) => {
+  const keptWrites: { value: unknown; lasts: string | undefined }[] = []
+  fakeEngine(on, { df: () => DF_FULL, keptWrites })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+
+  expect(keptWrites).toEqual([{ value: WARNED_OF_DISK, lasts: 'transcript' }])
+})
+
+// A resume in a new process and a plugin reload both start the mod's own memory over.
+test('a session that starts again does not repeat what its loops were told, and says what changed since', async ($, on) => {
+  let kept: HeardRecord = WARNED_OF_DISK
+  fakeEngine(on, { df: () => DF_FULL, kept: () => kept })
+  const note = async (): Promise<string | undefined> => (await $.tool.call({ tool: 'Bash', command: 'ls' })).context?.join('\n')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await note()).toBe(undefined)
+
+  kept = { sessionId: 's1', loops: { main: { levels: { 'disk:/': 'warn' }, at: 0, isWarned: true, isStale: false } } }
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await note()).toContain('- disk / 98% used (8.6G free) [crit, was warn]')
+})
+
+test('a session that starts again on a calm machine tells a loop that was warned that the pressure is over', async ($, on) => {
+  fakeEngine(on, { df: () => DF_CALM, kept: () => WARNED_OF_DISK })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).context?.join('\n')).toContain('back to normal')
+})
+
+// `--resume --fork-session` brings the parent's record, under the parent's id, to a conversation that holds its notes.
+test('a forked session takes over what its parent was told', async ($, on) => {
+  const keptWrites: { value: unknown; lasts: string | undefined }[] = []
+  fakeEngine(on, { df: () => DF_CALM, kept: () => ({ ...WARNED_OF_DISK, sessionId: 'parent' }), keptWrites })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).context?.join('\n')).toContain('back to normal')
+  expect((keptWrites.at(-1)?.value as HeardRecord).sessionId).toBe('s1')
+})
+
+test('a value that is no record, or one another conversation left in the process, is not taken over', async ($, on) => {
+  let kept: unknown = 'disk crit'
+  fakeEngine(on, { df: () => DF_CALM, kept: () => kept })
+  const note = async (): Promise<string | undefined> => (await $.tool.call({ tool: 'Bash', command: 'ls' })).context?.join('\n')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await note()).toBe(undefined)
+
+  kept = WARNED_OF_DISK
+  await $.session.end({ reason: 'resume', sessionId: 's1', resume: { id: 's1' } })
+  expect(await note()).toBe(undefined)
+})
+
+test('a warned agent that many others crowded out still hears that the pressure is over', async ($, on) => {
+  let df = DF_FULL
+  const clock = fakeEngine(on, { df: () => df })
+  const note = async (agentId: string): Promise<string | undefined> =>
+    (await $.tool.call({ tool: 'Read', file_path: '/a', agentId })).context?.join('\n')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await note('long-runner')).toContain('disk / 98% used')
+  for (let i = 0; i < MAX_LOOPS; i += 1) await note(`agent-${i}`)
+  df = DF_CALM
+  await clock.advance(SAMPLE_INTERVAL_MS * recoverySamples(SAMPLE_INTERVAL_MS))
+
+  expect(await note('long-runner')).toContain('back to normal')
+  expect(await note('long-runner')).toBe(undefined)
+  expect(await note('never-warned')).toBe(undefined)
+})
+
+test('after a resume of another conversation in the same process the main loop is told by that conversation\'s record', async ($, on) => {
+  let kept: unknown = undefined
+  fakeEngine(on, { df: () => DF_FULL, kept: () => kept, nextSessionId: () => 's-other' })
+  const note = async (): Promise<string | undefined> => (await $.tool.call({ tool: 'Bash', command: 'ls' })).context?.join('\n')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await note()).toContain('- disk / 98% used (8.6G free) [crit]')
+
+  // The other conversation was never warned: its main loop hears the pressure as news, with no change marks.
+  await $.session.end({ reason: 'resume', sessionId: 's1', resume: { id: 's1' } })
+  expect(await note()).toContain('- disk / 98% used (8.6G free) [crit]\nPlease: ')
+
+  // Back in one that was: nothing to repeat.
+  kept = { ...WARNED_OF_DISK, sessionId: 's-other' }
+  await $.session.end({ reason: 'resume', sessionId: 's-other', resume: { id: 's-other' } })
+  expect(await note()).toBe(undefined)
+})
+
+test('a prompt that a hook beneath drops leaves the main loop untold', async ($, on) => {
+  fakeEngine(on, { df: () => DF_FULL })
+  let isDropping = true
+  on('prompt.submit', (_, e) => (isDropping ? { drop: 'blocked by policy' } : { text: e.text, context: e.context ?? [] }))
+  const note = async (): Promise<string | undefined> => (await $.tool.call({ tool: 'Read', file_path: '/a' })).context?.join('\n')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: 'hello', wait: true, origin: { kind: 'composer' } })
+  expect(await note()).toContain('disk / 98% used')
+
+  // One that does enter counts: the loop is not told again.
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
+  isDropping = false
+  await $.prompt.submit({ text: 'hello', wait: true, origin: { kind: 'composer' } })
+  expect(await note()).toBe(undefined)
+})
+
+test('a prompt whose context a hook beneath strips leaves the main loop untold', async ($, on) => {
+  fakeEngine(on, { df: () => DF_FULL })
+  on('prompt.submit', (_, e) => ({ text: e.text, context: [] }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: 'hello', wait: true, origin: { kind: 'composer' } })
+
+  expect((await $.tool.call({ tool: 'Read', file_path: '/a' })).context?.join('\n')).toContain('disk / 98% used')
+})
+
+test('an agent started to run remotely is not told about this machine', async ($, on) => {
+  const prompts = fakeSpawn(on, 'sub-9')
+  // The Agent tool starts its agent while it runs, under the id of its own call.
+  fakeEngine(on, {
+    df: () => DF_FULL,
+    onTool: async toolUseId => {
+      await $.agent.spawn({ ...TASK, tool_use_id: toolUseId })
+    },
+  })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Agent', prompt: 'run the test suite', description: 'tests', subagent_type: 'general-purpose', isolation: 'remote' })
+  await $.tool.call({ tool: 'Agent', prompt: 'run the test suite', description: 'tests', subagent_type: 'general-purpose' })
+
+  expect(prompts[0]).toBe('run the test suite')
+  expect(prompts[1]).toContain('backpressure: this machine is under resource pressure')
+})
+
+test('a pending retell does not outlive the conversation it was for', async ($, on) => {
+  let df = DF_FULL
+  const clock = fakeEngine(on, { df: () => df })
+  const note = async (): Promise<string | undefined> => (await $.tool.call({ tool: 'Bash', command: 'ls' })).context?.join('\n')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await note()).toContain('disk / 98% used')
+  await $.session.compact({ trigger: 'auto', messages: [SUMMARY] })
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
+  df = DF_CALM
+  await clock.advance(SAMPLE_INTERVAL_MS * recoverySamples(SAMPLE_INTERVAL_MS))
+
+  expect(await note()).toBe(undefined)
+})
+
+/** A clock that can fail, to make the mod's own work fail: `mock.clock` cannot. */
+const failingClock = (on: On): { fail: () => void } => {
+  let isBroken = false
+  on('clock.now', () => {
+    if (isBroken) throw new Error('clock broke')
+    return { value: 0 }
+  })
+  on('clock.every', () => ({ value: undefined }))
+  return { fail: () => { isBroken = true } }
+}
+
+test('a failure of the mod\'s own work at a spawn leaves the spawn as it was', async ($, on) => {
+  const logs: string[] = []
+  const clock = failingClock(on)
+  fakeMachine(on, { df: () => DF_FULL, logs })
+  const prompts = fakeSpawn(on, 'sub-9')
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Read', file_path: '/a' })
+  clock.fail()
+  const result = await $.agent.spawn(TASK)
+
+  expect(result.agentId).toBe('sub-9')
+  expect(prompts).toEqual(['run the test suite'])
+  expect(logs.join('\n')).toContain('agent.spawn hook failed')
+})
+
+test('a failure of the mod\'s own work around a command leaves the tool\'s result as it was', async ($, on) => {
+  const logs: string[] = []
+  const clock = failingClock(on)
+  fakeMachine(on, { df: () => DF_FULL, logs })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Read', file_path: '/a' })
+  clock.fail()
+  const result = await $.tool.call({ tool: 'Bash', command: 'make' })
+
+  expect(result).toEqual({ result: {} })
+  expect(logs.join('\n')).toContain('tool.call hook failed')
 })
 
 test('terminal: the row sits above the person\'s own status line, not above the prompt', async ($, on) => {

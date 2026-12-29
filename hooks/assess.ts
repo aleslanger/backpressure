@@ -18,6 +18,8 @@ export type Sample = {
   isLoadEstimate: boolean
   /** CPU busy % measured over the last second where load is a poor stand-in for it (macOS); null elsewhere. */
   cpuBusyPercent: number | null
+  /** Processes the kernel has killed for lack of memory since boot (Linux); null elsewhere. A rise is an event, shown and told by oom.ts, not judged here. */
+  oomKills: number | null
   memTotalKiB: number | null
   memAvailableKiB: number | null
   psiMemory: Psi | null
@@ -150,9 +152,11 @@ const ADVICE: Record<string, string> = {
   memory: 'avoid memory-heavy jobs (large builds, many parallel processes, big datasets)',
   io: 'avoid heavy disk I/O (bulk copies, large installs, full-repo scans)',
   disk: 'avoid large downloads, builds, caches and docker images; do not delete files to free space without asking the user',
+  'memory:oom': "a command that ended with 'Killed' or exit code 137 probably ran out of memory: do not rerun it unchanged, lower its parallelism or memory use first",
 }
 
-const adviceFor = (resource: string): string => ADVICE[resource.split(':')[0] ?? resource] ?? ''
+/** A resource's own advice where it has one, else its kind's (`disk:/home` -> `disk`). */
+const adviceFor = (resource: string): string => ADVICE[resource] ?? ADVICE[resource.split(':')[0] ?? resource] ?? ''
 
 /** Builds the overall level and summary from per-resource findings. */
 export const fromFindings = (findings: readonly Finding[]): Assessment => {
@@ -168,8 +172,17 @@ export const assess = (s: Sample, t: Thresholds): Assessment =>
   )
 
 /** A stable key: changes only when some resource changes level. */
-export const signature = (a: Assessment): string =>
-  a.findings.filter(f => f.level !== 'ok').map(f => `${f.resource}=${f.level}`).sort().join(',')
+/** The resources a loop was told are under pressure, each with its level, so its next note can say what changed. */
+export type ToldLevels = ReadonlyMap<string, Level>
+
+export const pressureLevels = (a: Assessment): ToldLevels =>
+  new Map(a.findings.filter(f => f.level !== 'ok').map(f => [f.resource, f.level]))
+
+/** One string per set of resources and levels: two states a loop need not be told apart share it. */
+export const signatureOf = (levels: ToldLevels): string =>
+  [...levels].map(([resource, level]) => `${resource}=${level}`).sort().join(',')
+
+export const signature = (a: Assessment): string => signatureOf(pressureLevels(a))
 
 /** Always on the band, calm or not: CPU, memory and every watched disk. Stall sensors appear only under pressure. */
 const isHeadline = (resource: string): boolean =>
@@ -179,15 +192,39 @@ const isHeadline = (resource: string): boolean =>
 export const bandItems = (a: Assessment): BandItem[] =>
   a.findings.filter(f => f.level !== 'ok' || isHeadline(f.resource)).map(f => ({ level: f.level, ...f.gauge }))
 
-export const modelNote = (a: Assessment): string => {
+const RECOVERED = 'back to normal'
+const LIFTED = `${RECOVERED}; its earlier constraint no longer applies`
+const COMPLETE = 'This list is complete: constraints from earlier notes about any other resource no longer apply.'
+
+/** How a resource's level differs from the one its loop was last told. */
+const changeOf = (level: Level, told: Level | undefined): string =>
+  told === undefined ? 'new' : told === level ? 'unchanged' : `was ${told}`
+
+/**
+ * What the model reads. A loop's first note lists the resources under pressure. Given what
+ * the loop was told before and may still hold (`previous`), a later note also says how each
+ * one changed and names every resource that left pressure, so a constraint that ended is not
+ * left standing. `isRestated` marks a note that stands in for ones a compaction may have cut:
+ * with nothing to compare with, it says instead that its list is the whole state.
+ */
+export const modelNote = (a: Assessment, previous?: ToldLevels, isRestated = false): string => {
   if (a.level === 'ok') {
     return 'backpressure: machine resources are back to normal; resource constraints from earlier notes no longer apply.'
   }
   const bad = a.findings.filter(f => f.level !== 'ok')
   const advice = [...new Set(bad.map(f => adviceFor(f.resource)).filter(x => x !== ''))]
+  const tag = (f: Finding): string =>
+    previous === undefined ? f.level : `${f.level}, ${changeOf(f.level, previous.get(f.resource))}`
+  const recovered = [...(previous?.keys() ?? [])].filter(resource => !bad.some(f => f.resource === resource))
+  // A recovered resource still has a reading, unless its sensor went with it; then its key names it.
+  const textOf = (resource: string): string => a.findings.find(f => f.resource === resource)?.text ?? resource
+  // Its constraint is lifted only if no resource still under pressure gives the same advice.
+  const endOf = (resource: string): string => (advice.includes(adviceFor(resource)) ? RECOVERED : LIFTED)
   return [
     `backpressure: this machine is under resource pressure (${a.level.toUpperCase()}). Other agents share it.`,
-    ...bad.map(f => `- ${f.text} [${f.level}]`),
+    ...bad.map(f => `- ${f.text} [${tag(f)}]`),
+    ...recovered.map(resource => `- ${textOf(resource)} [${endOf(resource)}]`),
+    ...(isRestated ? [COMPLETE] : []),
     `Please: ${advice.join('; ')}.`,
   ].join('\n')
 }

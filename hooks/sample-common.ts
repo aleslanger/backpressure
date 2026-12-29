@@ -18,6 +18,7 @@ export const emptySample = (): Sample => ({
   instantLoad: null,
   isLoadEstimate: false,
   cpuBusyPercent: null,
+  oomKills: null,
   memTotalKiB: null,
   memAvailableKiB: null,
   psiMemory: null,

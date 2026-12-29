@@ -12,7 +12,7 @@ backpressure: this machine is under resource pressure (WARN). Other agents share
 Please: avoid large downloads, builds, caches and docker images; do not delete files to free space without asking the user.
 ```
 
-A coloured row always shows CPU load, memory in use and each watched disk, each with a small meter, and adds I/O or memory stalls when they occur. Green is normal, yellow a warning (⚠), red critical (⛔), in the theme's own colours. CPU is load per core, so it can pass 100% when work queues up. On macOS the meter shows how busy the CPUs were over the last second, read from `top`, because macOS load counts every runnable thread and can reach 1000% after boot or wake while the CPUs are only partly busy. Warnings still follow load. In the terminal the row sits under the prompt, directly above your own status line, which stays as it is; in the desktop app, which has no status line, it sits above the prompt. Where the window is too narrow, whole items wrap onto the next line; only when there are no rows left for that do the meters give way to the bare numbers. A toast appears when the overall state becomes critical. Agents are told only about resources under pressure.
+A coloured row always shows CPU load, memory in use and each watched disk, each with a small meter, and adds I/O or memory stalls, or a recent out-of-memory kill, when they occur. Green is normal, yellow a warning (⚠), red critical (⛔), in the theme's own colours. CPU is load per core, so it can pass 100% when work queues up. On macOS the meter shows how busy the CPUs were over the last second, read from `top`, because macOS load counts every runnable thread and can reach 1000% after boot or wake while the CPUs are only partly busy. Warnings still follow load. In the terminal the row sits under the prompt, directly above your own status line, which stays as it is; in the desktop app, which has no status line, it sits above the prompt. Where the window is too narrow, whole items wrap onto the next line; only when there are no rows left for that do the meters give way to the bare numbers. A toast appears when the overall state becomes critical. Agents are told about resources under pressure, and when one they were warned about has recovered.
 
 ## Quick start
 
@@ -111,9 +111,10 @@ Backpressure samples local system metrics on Linux, WSL, macOS and Windows. It a
 | Available memory | `MemAvailable` as a share of RAM | Available RAM estimated from `vm_stat` | Free physical memory as a share of RAM | ≤ 15% / ≤ 7% |
 | Kernel memory pressure | — | Kernel-reported pressure level | — | Kernel warning / critical |
 | Memory and I/O stalls | Pressure Stall Information (PSI), 10-second averages | — | — | `some` ≥ 20% / `full` ≥ 20% |
+| Out-of-memory kills | A rise of `oom_kill` in `/proc/vmstat` (kernel 4.13 or later) | — | — | Any kill is critical for 2 minutes |
 | Disk space | `df -kP` for configured paths | `df -kP` for configured paths | Fixed drives reported by PowerShell | ≥ 90% used / ≥ 97% used, or ≥ 90% used with ≤ 2 GiB free |
 
-Paths on the same filesystem are counted once. Available RAM and memory stalls drive memory alerts independently of swap usage.
+Paths on the same filesystem are counted once. Available RAM and memory stalls drive memory alerts independently of swap usage. Out-of-memory kills are counted for the whole machine, whichever process was killed, including one that went over the memory limit of its container or cgroup while the machine had memory to spare, and only those that happen while the session runs.
 
 In a container with a CPU quota, load is divided by the host's CPU count rather than the quota, so CPU pressure is understated. Lower `loadPerCpuWarn` and `loadPerCpuCrit` in proportion. For example, divide both by 4 for a 4-CPU quota on a 16-CPU host. Memory readings also describe the host, not the container's memory limit.
 
@@ -121,10 +122,25 @@ In a container with a CPU quota, load is divided by the host's CPU count rather 
 
 - **Sampling** runs once at session start and then every 5 seconds by default. Windows runs PowerShell for each sample, so its minimum interval is 30 seconds. Each Claude Code session runs its own sampler and shares those readings with its subagents.
 - **Agent notes** use the latest sample. The main agent can receive a note with your next prompt, and the main agent and subagents can receive one with a tool result. Each receives a note when it first encounters pressure, when a monitored resource changes severity, and when resources return to normal. While the overall state remains critical, reminders are eligible every 10 minutes and arrive on the next prompt or tool result for that agent.
+- **Later notes say what changed.** While an agent has been told of pressure that has not fully passed, each line of its next note is marked `new`, `was warn` or `was crit` (its earlier level), or `unchanged`, and a resource that recovered while others stay under pressure gets its own line, so its earlier advice is not kept by mistake:
+
+  ```text
+  backpressure: this machine is under resource pressure (CRIT). Other agents share it.
+  - disk / 98% used (8.6G free) [crit, unchanged]
+  - cpu load 0.1/16 cores [back to normal; its earlier constraint no longer applies]
+  Please: avoid large downloads, builds, caches and docker images; do not delete files to free space without asking the user.
+  ```
+
+  A recovered line says only `[back to normal]` when another reading still calls for the same care, as when available memory recovers while the memory stall stays high.
+
+- **A new subagent** started while the machine is under pressure has the note added to the end of its task, so it knows before its first command, and it is not told again by its first tool result. A forked subagent starts with its parent's conversation, so its task carries only what has changed since the parent was last told. A resumed subagent is told with its first tool result, and one that was warned earlier is told then even when the machine is back to normal. An agent started by a workflow is also told with its first tool result, and may therefore hear the note twice: a workflow can keep its tasks from being changed, and nothing says when it did. An agent that the Agent tool is asked to run remotely (`isolation: "remote"`) gets no note with its task, because it runs on another machine; one whose own definition sends it there cannot be told apart and is briefed like any other.
+- **A note counts as delivered** only where an agent reads it. If another plugin drops your prompt, or lets it in without the note, the main agent is told with its next prompt or tool result instead. A tool call that another plugin makes itself carries no note.
+- **An out-of-memory kill** (Linux and WSL) is an event, not a level. The count is read before and after each Bash command that runs in the foreground, so the result of a command during which a process was killed carries the note, however long the command ran, with advice not to rerun it unchanged. Every other agent, and an agent whose command ran in the background, is told once with its next prompt or tool result if that comes within 2 minutes of the kill; the row shows the kill for those 2 minutes. The 2 minutes count from the last reading before the kill was noticed, so "in the last 2 minutes" is never said of an older kill: with `intervalSeconds` above 120, a kill that only the periodic sample finds is not announced, and the result of the killed command is what reports it. No later note takes the advice back, because it concerns the command and not a state of the machine that passes.
 - **Recovery** is tracked per resource. Escalations take effect on the first sample. Leaving critical requires consecutive readings below critical, and clearing an alert requires consecutive normal readings, enough of them to reach about 30 seconds after the last high reading and never fewer than three. At the default 5-second interval that is six readings.
 - **CPU on Linux and WSL** follows the run queue rather than the 1-minute load average, so a sudden overload shows within about 10 to 15 seconds at twice the CPU count, or about 15 to 20 seconds at one and a half times, instead of about a minute. Load is averaged over about 15 seconds as it rises and a minute as it falls, so bursty work, such as tests run every few seconds, keeps one alert instead of announcing each burst. Recovery after an overload still takes about a minute and a half, a little sooner than before.
 - **Missing readings** are logged when detected. If a sensor already had an active alert, the row keeps its last reading and marks it `(stale)`. Recovery requires fresh readings.
-- **Compaction** can summarize earlier notes away. After `/compact` or an automatic compaction, the compacted agent, main or subagent, receives the current state again with its next prompt or tool result.
+- **Compaction** can summarize earlier notes away, or keep a warning and drop the note that ended it. After `/compact` or an automatic compaction, the compacted agent, main or subagent, receives the current state again with its next prompt or tool result. An agent that was warned earlier in the conversation is told then even when the machine is back to normal, and under pressure its note adds that the list is complete, so a warning the summary kept about any other resource is dropped; an agent that never was warned hears nothing on a calm machine.
+- **What each agent was told** is kept with the conversation, as a small record in its transcript: the resources and levels each agent was last told, when, and whether it was ever warned. Nothing else is stored. After `claude --resume`, `/resume` or a plugin reload, standing pressure is therefore not announced as new (a reminder that has fallen due while the state is critical still comes), a change since then is marked as one, and an agent that was warned hears that the machine is back to normal. A rewind goes back to the record as it stood at that point. A forked session (`--fork-session`) takes over what its parent was told. Out-of-memory kills are not kept: the kernel's count starts over at boot. Full records are held for at most 200 agents at once; past that the one that heard something longest ago gives way, never the main agent, and is told the current state again with its next tool result, calm or not.
 
 This applies to interactive sessions and `claude -p` runs that load Backpressure, including their subagents.
 
@@ -186,7 +202,9 @@ make check
 | [Meter](hooks/meter.ts) | Meters, item widths and wrapping the row into lines. |
 | [Sampling](hooks/sample.ts) and [platform defaults](hooks/platform.ts) | Select platform-specific sensors, disk paths, and sampling limits. |
 | [Assessment](hooks/assess.ts) and [recovery](hooks/stabilise.ts) | Turn readings into alerts and confirm when a resource has recovered. |
-| [Notifications](hooks/notify.ts) and [configuration](hooks/config.ts) | Track what each agent has been told and validate settings. |
+| [Out-of-memory kills](hooks/oom.ts) | Turn a rise of the kernel's kill count into an alert that lasts 2 minutes. |
+| [Notifications](hooks/notify.ts) and [configuration](hooks/config.ts) | Decide when an agent is due a note and validate settings. |
+| [What agents heard](hooks/heard.ts) and [its kept copy](hooks/kept.ts) | Track what each agent has been told and keep that record with the conversation. |
 
 ## License
 
